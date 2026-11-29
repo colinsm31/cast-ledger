@@ -2,7 +2,7 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(7);
+select plan(5);
 
 -- $18 labour; strings at $20 (b1, in the fixtures) and $30.
 update settings set stringing_labor = 18, tax_stringing = false where id;
@@ -57,26 +57,8 @@ select results_eq(
   $$ values (96.00::numeric, 50.00::numeric, 36.00::numeric, 10.00::numeric) $$,
   'up: $30 strings + $18 labour; down: $20 strings + $18 labour, the give-back all strings');
 
--- Older lines are filled in from the job's price before its string changes.
-select tests.clear_authentication();
-update sale_lines set strings_amount = null, labor_amount = null, split_estimated = false
- where string_job_id in ('00000000-0000-0000-0000-000000000f01', '00000000-0000-0000-0000-000000000f02');
-select fill_sale_line_strings_split();
-select results_eq(
-  $$ select strings_amount, labor_amount, split_estimated from sale_lines
-      where string_job_id = '00000000-0000-0000-0000-000000000f01' and kind = 'charge' $$,
-  $$ values (20.00::numeric, 18.00::numeric, true) $$,
-  'an older charge is filled in from before its string change (up), marked estimated');
-select results_eq(
-  $$ select strings_amount, labor_amount from sale_lines
-      where string_job_id = '00000000-0000-0000-0000-000000000f02' and kind = 'charge' $$,
-  $$ values (30.00::numeric, 18.00::numeric) $$,
-  'and from before a give-back (down)');
-select results_eq(
-  $$ select strings_amount, labor_amount, split_estimated from sale_lines
-      where string_job_id = '00000000-0000-0000-0000-000000000f01' and kind = 'string_change' $$,
-  $$ values (10.00::numeric, 0.00::numeric, false) $$,
-  'an older string change is all strings');
+-- The one-time backfill of older lines has run everywhere and is gone (0128).
+select hasnt_function('public', 'fill_sale_line_strings_split', 'the one-time strings/labour backfill is gone');
 
 select * from finish();
 rollback;

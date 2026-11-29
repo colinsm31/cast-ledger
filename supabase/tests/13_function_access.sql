@@ -31,10 +31,14 @@ select is(
     'is_admin', 'is_staff',
     -- writes: calls require_staff() (0108)
     'open_drawer',
+    -- writes: calls require_staff(), then admins only (0123)
+    'queue_purchase_order_email',
     -- writes: calls require_staff() (0087)
     'queue_receipt_email',
     -- read-only: calls require_staff()
     'quote_sale',
+    -- writes: calls require_staff() (0121)
+    'receive_purchase_order',
     'receive_stock', 'receive_units',
     -- writes: calls require_staff() (0110)
     'record_drawer_movement',
@@ -46,10 +50,15 @@ select is(
     'require_staff',
     -- writes: calls require_staff() (0086)
     'resend_notification',
+    -- writes: calls require_staff(), then admins only (0120)
+    'save_purchase_order',
     -- writes: calls require_staff() (0076)
     'set_customer_active',
     -- writes: call require_staff() (0071, 0076, 0068, 0067)
-    'set_demo_due', 'set_gift_card_active', 'set_unit_barcode', 'set_unit_status',
+    'set_demo_due', 'set_gift_card_active',
+    -- writes: calls require_staff(), then admins only (0120)
+    'set_purchase_order_status',
+    'set_unit_barcode', 'set_unit_status',
     -- checks is_admin() first
     'set_user_role',
     -- read-only: call require_staff()

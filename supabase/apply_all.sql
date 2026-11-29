@@ -26523,4 +26523,2758 @@ $$;
 revoke all on function report_demos(timestamptz, timestamptz) from public, anon;
 grant execute on function report_demos(timestamptz, timestamptz) to authenticated;
 
+-- >>> supabase/migrations/0119_vendors.sql
+-- =============================================================================
+-- 0119_vendors.sql — the shop's vendors, and each product's default vendor
+-- (AceStock, Phase 4C)
+--
+-- Adds:
+--   1. vendors — who the shop buys from: contact, email, phone, address, the
+--      shop's account number with them, payment terms and notes. Everyone
+--      signed in reads them; admins add and edit them. Vendors aren't deleted
+--      (purchase orders will point at them); an admin marks one inactive.
+--   2. products.vendor_id / products.vendor_sku — the vendor a product is
+--      usually ordered from, and that vendor's code for it. Staff who edit
+--      products set them, like the rest of the product.
+--
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Vendors -----------------------------------------------------------------
+create table if not exists vendors (
+  id              uuid primary key default gen_random_uuid(),
+  name            text not null check (char_length(btrim(name)) between 1 and 100),
+  contact_name    text check (char_length(contact_name) <= 100),
+  email           text check (email is null or is_valid_email(email)),
+  phone           text check (char_length(phone) <= 40),
+  address         text check (char_length(address) <= 500),
+  account_number  text check (char_length(account_number) <= 60),
+  terms           text check (char_length(terms) <= 100),
+  notes           text check (char_length(notes) <= 2000),
+  is_active       boolean not null default true,
+  created_by      uuid default auth.uid() references profiles (id),
+  created_at      timestamptz not null default now(),
+  updated_at      timestamptz not null default now()
+);
+comment on table vendors is 'Who the shop buys from: contact, account number, terms (0119)';
+comment on column vendors.terms is 'Payment terms as the vendor states them, e.g. Net 30';
+create unique index if not exists uq_vendors_name on vendors (lower(btrim(name)));
+
+drop trigger if exists trg_vendors_updated_at on vendors;
+create trigger trg_vendors_updated_at before update on vendors
+  for each row execute function set_updated_at();
+
+alter table vendors enable row level security;
+drop policy if exists vendors_staff_select on vendors;
+drop policy if exists vendors_admin_insert on vendors;
+drop policy if exists vendors_admin_update on vendors;
+create policy vendors_staff_select on vendors for select to authenticated using (is_staff());
+create policy vendors_admin_insert on vendors for insert to authenticated with check (is_admin());
+create policy vendors_admin_update on vendors for update to authenticated using (is_admin()) with check (is_admin());
+revoke all on vendors from anon, authenticated;
+grant select on vendors to authenticated;
+grant insert (id, name, contact_name, email, phone, address, account_number, terms, notes, is_active)
+  on vendors to authenticated;
+grant update (name, contact_name, email, phone, address, account_number, terms, notes, is_active)
+  on vendors to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on vendors;
+create trigger trg_enforce_staff_writer before insert or update or delete on vendors
+  for each statement execute function enforce_staff_writer();
+
+-- 2. Each product's default vendor and vendor SKU -----------------------------
+alter table products add column if not exists vendor_id uuid references vendors (id);
+alter table products add column if not exists vendor_sku text;
+alter table products drop constraint if exists ck_products_vendor_sku;
+alter table products add constraint ck_products_vendor_sku
+  check (vendor_sku is null or char_length(btrim(vendor_sku)) between 1 and 60);
+comment on column products.vendor_id is 'The vendor this product is usually ordered from (0119)';
+comment on column products.vendor_sku is 'The default vendor''s own code for this product (0119)';
+create index if not exists idx_products_vendor on products (vendor_id) where vendor_id is not null;
+
+-- >>> supabase/migrations/0120_purchase_orders.sql
+-- =============================================================================
+-- 0120_purchase_orders.sql — purchase orders to vendors (AceStock, Phase 4C)
+--
+-- Adds:
+--   1. purchase_orders — one order to one vendor, numbered PO-1001, PO-1002…
+--      Stored statuses: draft → sent → closed, or cancelled. Whether a sent
+--      order is partly or fully received is worked out from its lines.
+--   2. po_lines — what's ordered: one line per product, with the quantity, the
+--      unit cost and the vendor's SKU as entered on the order. qty_received
+--      counts what's come in (receiving against the order arrives in 0121).
+--   3. save_purchase_order(id, vendor, lines, note) — create an order, or edit
+--      a draft or sent one. A line already partly received can't drop below
+--      what's in, or be removed. Admins only.
+--   4. set_purchase_order_status(id, action) — 'send', 'close' (stop waiting
+--      for the rest of a partly received order) or 'cancel' (nothing
+--      received yet). Admins only.
+--
+-- Everyone signed in reads orders (staff receive against them); they change
+-- only through the two functions. Re-runnable.
+-- =============================================================================
+
+-- 1. Purchase orders -----------------------------------------------------------
+create sequence if not exists purchase_order_number_seq start with 1001;
+
+create table if not exists purchase_orders (
+  id          uuid primary key default gen_random_uuid(),
+  number      integer not null unique default nextval('purchase_order_number_seq'),
+  vendor_id   uuid not null references vendors (id),
+  status      text not null default 'draft' check (status in ('draft', 'sent', 'closed', 'cancelled')),
+  note        text check (char_length(note) <= 1000),
+  created_by  uuid default auth.uid() references profiles (id),
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now(),
+  sent_at     timestamptz,
+  sent_by     uuid references profiles (id),
+  closed_at   timestamptz,
+  closed_by   uuid references profiles (id),
+  constraint ck_purchase_orders_sent check (status = 'draft' or status = 'cancelled' or sent_at is not null),
+  constraint ck_purchase_orders_closed check ((status in ('closed', 'cancelled')) = (closed_at is not null))
+);
+alter sequence purchase_order_number_seq owned by purchase_orders.number;
+comment on table purchase_orders is 'An order to a vendor, numbered PO-<number> (0120)';
+create index if not exists idx_purchase_orders_vendor on purchase_orders (vendor_id, created_at desc);
+create index if not exists idx_purchase_orders_open on purchase_orders (created_at desc) where status in ('draft', 'sent');
+
+drop trigger if exists trg_purchase_orders_updated_at on purchase_orders;
+create trigger trg_purchase_orders_updated_at before update on purchase_orders
+  for each row execute function set_updated_at();
+
+alter table purchase_orders enable row level security;
+drop policy if exists purchase_orders_staff_select on purchase_orders;
+create policy purchase_orders_staff_select on purchase_orders for select to authenticated using (is_staff());
+revoke all on purchase_orders from anon, authenticated;
+grant select on purchase_orders to authenticated;
+revoke all on sequence purchase_order_number_seq from anon, authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on purchase_orders;
+create trigger trg_enforce_staff_writer before insert or update or delete on purchase_orders
+  for each statement execute function enforce_staff_writer();
+
+-- 2. Lines ----------------------------------------------------------------------
+create table if not exists po_lines (
+  id                 uuid primary key default gen_random_uuid(),
+  purchase_order_id  uuid not null references purchase_orders (id) on delete cascade,
+  line_no            integer not null check (line_no > 0),
+  product_id         uuid not null references products (id),
+  vendor_sku         text check (vendor_sku is null or char_length(btrim(vendor_sku)) between 1 and 60),
+  qty_ordered        numeric(14, 3) not null check (qty_ordered > 0 and qty_ordered <= 99999),
+  unit_cost          numeric(12, 2) check (unit_cost >= 0 and unit_cost <> 'NaN'),
+  qty_received       numeric(14, 3) not null default 0 check (qty_received >= 0),
+  constraint ck_po_lines_received check (qty_received <= qty_ordered),
+  constraint uq_po_lines_product unique (purchase_order_id, product_id)
+);
+comment on table po_lines is 'What a purchase order asks for, and how much has come in (0120)';
+create index if not exists idx_po_lines_product on po_lines (product_id);
+
+alter table po_lines enable row level security;
+drop policy if exists po_lines_staff_select on po_lines;
+create policy po_lines_staff_select on po_lines for select to authenticated using (is_staff());
+revoke all on po_lines from anon, authenticated;
+grant select on po_lines to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on po_lines;
+create trigger trg_enforce_staff_writer before insert or update or delete on po_lines
+  for each statement execute function enforce_staff_writer();
+
+-- 3. Internal: only admins manage purchase orders --------------------------------
+create or replace function require_purchasing_admin()
+returns void
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+begin
+  perform require_staff();
+  if auth.uid() is not null and not is_admin() then
+    raise exception 'Only an admin can create or change purchase orders' using errcode = '42501';
+  end if;
+end;
+$$;
+revoke all on function require_purchasing_admin() from public, anon, authenticated;
+
+-- 4. save_purchase_order ----------------------------------------------------------
+-- p_lines: [{"product_id": …, "qty": 6, "unit_cost": 12.50, "vendor_sku": "AB-1"}, …]
+-- in the order they're shown. Returns the order's id.
+create or replace function save_purchase_order(
+  p_po_id     uuid,
+  p_vendor_id uuid,
+  p_lines     jsonb,
+  p_note      text
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_line      jsonb;
+  v_no        integer := 0;
+  v_product   products%rowtype;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_sku       text;
+  v_existing  po_lines%rowtype;
+  v_seen      uuid[] := '{}';
+  v_note      text := nullif(btrim(coalesce(p_note, '')), '');
+begin
+  perform require_purchasing_admin();
+
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0 then
+    raise exception 'Add at least one product to the order' using errcode = '22023';
+  end if;
+
+  select * into v_vendor from vendors where id = p_vendor_id;
+  if not found then
+    raise exception 'Choose a vendor for the order' using errcode = '22023';
+  end if;
+
+  if p_po_id is null then
+    if not v_vendor.is_active then
+      raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+    end if;
+    insert into purchase_orders (vendor_id, note) values (p_vendor_id, v_note)
+      returning * into v_po;
+  else
+    select * into v_po from purchase_orders where id = p_po_id for update;
+    if not found then
+      raise exception 'Purchase order not found' using errcode = 'P0002';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      raise exception 'PO-% is %; it can''t be changed', v_po.number, v_po.status using errcode = '22023';
+    end if;
+    if v_po.vendor_id <> p_vendor_id then
+      if exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received > 0) then
+        raise exception 'PO-% has items received from %; its vendor can''t change', v_po.number,
+          (select name from vendors where id = v_po.vendor_id) using errcode = '22023';
+      end if;
+      if not v_vendor.is_active then
+        raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+      end if;
+    end if;
+    update purchase_orders set vendor_id = p_vendor_id, note = v_note where id = v_po.id;
+  end if;
+
+  for v_line in select value from jsonb_array_elements(p_lines) loop
+    v_no := v_no + 1;
+    if jsonb_typeof(v_line) <> 'object' or jsonb_typeof(v_line -> 'product_id') <> 'string' then
+      raise exception 'Line %: choose a product', v_no using errcode = '22023';
+    end if;
+    select * into v_product from products where id = (v_line ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'Line %: unknown product', v_no using errcode = '22023';
+    end if;
+    if v_product.id = any(v_seen) then
+      raise exception '% is on the order twice; put it on one line', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_product.id;
+
+    if jsonb_typeof(v_line -> 'qty') <> 'number' then
+      raise exception 'Line %: enter a quantity', v_no using errcode = '22023';
+    end if;
+    v_qty := (v_line ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty <= 0 then
+      raise exception 'Line %: the quantity must be more than 0', v_no using errcode = '22023';
+    end if;
+    if v_product.is_serialized and v_qty <> trunc(v_qty) then
+      raise exception '% is tracked by unit; order whole units', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+
+    if v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') = 'number' then
+      v_cost := (v_line ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'Line %: the unit cost can''t be negative', v_no using errcode = '22023';
+      end if;
+    elsif v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') <> 'null' then
+      raise exception 'Line %: the unit cost must be a number', v_no using errcode = '22023';
+    else
+      v_cost := null;
+    end if;
+    v_sku := nullif(btrim(coalesce(v_line ->> 'vendor_sku', '')), '');
+
+    select * into v_existing from po_lines
+     where purchase_order_id = v_po.id and product_id = v_product.id
+     for update;
+    if found then
+      if v_qty < v_existing.qty_received then
+        raise exception '% of % have been received; the order can''t be for fewer',
+          trim_scale(v_existing.qty_received), trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+          using errcode = '22023';
+      end if;
+      update po_lines
+         set line_no = v_no, qty_ordered = v_qty, unit_cost = v_cost, vendor_sku = v_sku
+       where id = v_existing.id;
+    else
+      if not v_product.is_active then
+        raise exception '% is inactive; it can''t be added to an order',
+          trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+      end if;
+      insert into po_lines (purchase_order_id, line_no, product_id, vendor_sku, qty_ordered, unit_cost)
+      values (v_po.id, v_no, v_product.id, v_sku, v_qty, v_cost);
+    end if;
+  end loop;
+
+  -- Lines left off the list are removed, unless something has come in on them.
+  select l.* into v_existing from po_lines l
+   where l.purchase_order_id = v_po.id and not (l.product_id = any(v_seen)) and l.qty_received > 0
+   limit 1;
+  if found then
+    raise exception '% has been received on PO-%; it stays on the order',
+      (select trim(coalesce(brand || ' ', '') || name) from products where id = v_existing.product_id), v_po.number
+      using errcode = '22023';
+  end if;
+  delete from po_lines where purchase_order_id = v_po.id and not (product_id = any(v_seen));
+
+  return v_po.id;
+end;
+$$;
+revoke all on function save_purchase_order(uuid, uuid, jsonb, text) from public, anon;
+grant execute on function save_purchase_order(uuid, uuid, jsonb, text) to authenticated;
+
+-- 5. set_purchase_order_status ------------------------------------------------------
+create or replace function set_purchase_order_status(p_po_id uuid, p_action text)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_received  boolean;
+begin
+  perform require_purchasing_admin();
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  v_received := exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received > 0);
+
+  if v_po.status in ('closed', 'cancelled') then
+    raise exception 'PO-% is already %', v_po.number, v_po.status using errcode = '22023';
+  end if;
+
+  case p_action
+    when 'send' then
+      if v_po.status = 'draft' then
+        update purchase_orders set status = 'sent', sent_at = now(), sent_by = auth.uid() where id = v_po.id;
+      end if;
+      return 'sent';
+    when 'close' then
+      if not v_received then
+        raise exception 'Nothing has been received on PO-%; cancel it instead', v_po.number using errcode = '22023';
+      end if;
+      update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+      return 'closed';
+    when 'cancel' then
+      if v_received then
+        raise exception 'Items have been received on PO-%; close it instead', v_po.number using errcode = '22023';
+      end if;
+      update purchase_orders set status = 'cancelled', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+      return 'cancelled';
+    else
+      raise exception 'Unknown purchase order action: %', p_action using errcode = '22023';
+  end case;
+end;
+$$;
+revoke all on function set_purchase_order_status(uuid, text) from public, anon;
+grant execute on function set_purchase_order_status(uuid, text) to authenticated;
+
+-- >>> supabase/migrations/0121_receive_purchase_orders.sql
+-- =============================================================================
+-- 0121_receive_purchase_orders.sql — receiving a shipment against its purchase
+-- order (AceStock, Phase 4C)
+--
+-- Adds:
+--   1. po_receipts / po_receipt_lines — each delivery checked in against an
+--      order: who, when, and per line how many came in at what unit cost (and
+--      the stock entry it made).
+--   2. product_units.po_line_id — the order line a racquet came in on.
+--   3. receive_purchase_order(order, lines, note) — any staff member checks in
+--      what arrived on a sent order:
+--        • counted stock goes on the stock ledger as a receipt at its cost;
+--        • a racquet line takes one barcode per frame (blank = label it
+--          later), each becoming a unit in stock;
+--        • nothing beyond what's still open on a line is taken;
+--        • the order's unit cost is used; only an admin can enter another;
+--        • the product's cost becomes the latest received cost;
+--        • the order closes itself once nothing is left open.
+--   4. save_purchase_order (0120) again, the same but for one fix: a line with
+--      no product or no quantity at all is refused with a message, instead of
+--      slipping past the check (a missing key isn't "not a number" in SQL;
+--      it's unknown) and failing on a not-null column.
+--
+-- Receipts are read by everyone signed in and written only by the function.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Receipts --------------------------------------------------------------------
+create table if not exists po_receipts (
+  id                 uuid primary key default gen_random_uuid(),
+  purchase_order_id  uuid not null references purchase_orders (id),
+  received_at        timestamptz not null default now(),
+  received_by        uuid default auth.uid() references profiles (id),
+  note               text check (char_length(note) <= 500)
+);
+comment on table po_receipts is 'A delivery checked in against a purchase order (0121)';
+create index if not exists idx_po_receipts_order on po_receipts (purchase_order_id, received_at);
+
+create table if not exists po_receipt_lines (
+  id                uuid primary key default gen_random_uuid(),
+  po_receipt_id     uuid not null references po_receipts (id),
+  po_line_id        uuid not null references po_lines (id),
+  qty               numeric(14, 3) not null check (qty > 0),
+  unit_cost         numeric(12, 2) check (unit_cost >= 0),
+  inventory_txn_id  uuid references inventory_txns (id)
+);
+comment on table po_receipt_lines is 'How much of one order line came in on a delivery, at what cost (0121)';
+create index if not exists idx_po_receipt_lines_receipt on po_receipt_lines (po_receipt_id);
+create index if not exists idx_po_receipt_lines_line on po_receipt_lines (po_line_id);
+
+alter table po_receipts enable row level security;
+alter table po_receipt_lines enable row level security;
+drop policy if exists po_receipts_staff_select on po_receipts;
+drop policy if exists po_receipt_lines_staff_select on po_receipt_lines;
+create policy po_receipts_staff_select on po_receipts for select to authenticated using (is_staff());
+create policy po_receipt_lines_staff_select on po_receipt_lines for select to authenticated using (is_staff());
+revoke all on po_receipts, po_receipt_lines from anon, authenticated;
+grant select on po_receipts, po_receipt_lines to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on po_receipts;
+create trigger trg_enforce_staff_writer before insert or update or delete on po_receipts
+  for each statement execute function enforce_staff_writer();
+drop trigger if exists trg_enforce_staff_writer on po_receipt_lines;
+create trigger trg_enforce_staff_writer before insert or update or delete on po_receipt_lines
+  for each statement execute function enforce_staff_writer();
+
+-- 2. The order line a unit came in on ----------------------------------------------
+alter table product_units add column if not exists po_line_id uuid references po_lines (id);
+comment on column product_units.po_line_id is 'The purchase order line this unit was received on (0121)';
+create index if not exists idx_product_units_po_line on product_units (po_line_id) where po_line_id is not null;
+
+-- 3. receive_purchase_order ----------------------------------------------------------
+-- p_lines: [{"po_line_id": …, "qty": 4, "unit_cost": 7.50}                 counted stock
+--           {"po_line_id": …, "barcodes": ["RQ-1", "", "RQ-3"]}]           racquets
+-- unit_cost may be left out (the order's cost is used). Lines with nothing
+-- received can be left out or sent with qty 0. Returns the receipt's id.
+create or replace function receive_purchase_order(p_po_id uuid, p_lines jsonb, p_note text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_receipt   uuid;
+  v_el        jsonb;
+  v_line      po_lines%rowtype;
+  v_product   products%rowtype;
+  v_name      text;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_open      numeric;
+  v_code      text;
+  v_codes     text[];
+  v_txn       uuid;
+  v_seen      uuid[] := '{}';
+  v_count     integer := 0;
+begin
+  perform require_staff();
+
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status = 'draft' then
+    raise exception 'PO-% is still a draft; an admin marks it sent before it''s received', v_po.number
+      using errcode = '22023';
+  end if;
+  if v_po.status <> 'sent' then
+    raise exception 'PO-% is %; nothing more can be received on it', v_po.number, v_po.status
+      using errcode = '22023';
+  end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  insert into po_receipts (purchase_order_id, note)
+  values (v_po.id, nullif(btrim(coalesce(p_note, '')), ''))
+  returning id into v_receipt;
+
+  for v_el in select value from jsonb_array_elements(p_lines) loop
+    if jsonb_typeof(v_el) <> 'object' or jsonb_typeof(v_el -> 'po_line_id') is distinct from 'string' then
+      raise exception 'Each received line needs its order line' using errcode = '22023';
+    end if;
+    select * into v_line from po_lines
+     where id = (v_el ->> 'po_line_id')::uuid and purchase_order_id = v_po.id
+     for update;
+    if not found then
+      raise exception 'That line isn''t on PO-%', v_po.number using errcode = '22023';
+    end if;
+    if v_line.id = any(v_seen) then
+      raise exception 'A line was sent twice; send each line once' using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_line.id;
+    select * into v_product from products where id = v_line.product_id;
+    v_name := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+    -- How many: one per barcode for a racquet, the typed quantity otherwise.
+    if v_product.is_serialized then
+      if jsonb_typeof(v_el -> 'barcodes') is distinct from 'array' then
+        raise exception '% is tracked by unit; scan each frame (or leave its barcode blank)', v_name
+          using errcode = '22023';
+      end if;
+      select coalesce(array_agg(nullif(btrim(coalesce(value #>> '{}', '')), '') order by ordinality), '{}')
+        into v_codes
+        from jsonb_array_elements(v_el -> 'barcodes') with ordinality;
+      v_qty := cardinality(v_codes);
+      if (select count(*) from unnest(v_codes) c where c is not null)
+         <> (select count(distinct c) from unnest(v_codes) c where c is not null) then
+        raise exception 'The same barcode was scanned twice for %', v_name using errcode = '22023';
+      end if;
+    else
+      if v_el ? 'barcodes' then
+        raise exception '% is counted, not tracked by unit; enter a quantity', v_name using errcode = '22023';
+      end if;
+      if jsonb_typeof(v_el -> 'qty') is distinct from 'number' then
+        raise exception 'Enter how many % arrived', v_name using errcode = '22023';
+      end if;
+      v_qty := (v_el ->> 'qty')::numeric;
+      perform require_half_units(v_qty, 'Quantity');
+      if v_qty < 0 then
+        raise exception 'The quantity of % can''t be negative', v_name using errcode = '22023';
+      end if;
+    end if;
+    continue when v_qty = 0;
+
+    v_open := v_line.qty_ordered - v_line.qty_received;
+    if v_qty > v_open then
+      raise exception 'Only % of % % still open on PO-%; an admin can add more to the order first',
+        trim_scale(v_open), v_name, case when v_open = 1 then 'is' else 'are' end, v_po.number
+        using errcode = '22023';
+    end if;
+
+    -- The order's cost, unless an admin enters another.
+    if jsonb_typeof(v_el -> 'unit_cost') = 'number' then
+      v_cost := (v_el ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'The unit cost of % can''t be negative', v_name using errcode = '22023';
+      end if;
+      if v_cost is distinct from v_line.unit_cost and auth.uid() is not null and not is_admin() then
+        raise exception 'Only an admin can change a cost while receiving' using errcode = '42501';
+      end if;
+    elsif v_el ? 'unit_cost' and jsonb_typeof(v_el -> 'unit_cost') <> 'null' then
+      raise exception 'The unit cost of % must be a number', v_name using errcode = '22023';
+    else
+      v_cost := v_line.unit_cost;
+    end if;
+
+    if v_product.is_serialized then
+      v_txn := null;
+      foreach v_code in array v_codes loop
+        insert into product_units (product_id, barcode, po_line_id) values (v_product.id, v_code, v_line.id);
+      end loop;
+    else
+      insert into inventory_txns (txn_type, product_id, qty, unit_cost, note)
+      values ('receive', v_product.id, v_qty, v_cost, 'PO-' || v_po.number)
+      returning id into v_txn;
+    end if;
+
+    insert into po_receipt_lines (po_receipt_id, po_line_id, qty, unit_cost, inventory_txn_id)
+    values (v_receipt, v_line.id, v_qty, v_cost, v_txn);
+    update po_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    if v_cost is not null then
+      update products set cost = v_cost where id = v_product.id and cost is distinct from v_cost;
+    end if;
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  -- Everything in: the order is done.
+  if not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_receipt;
+end;
+$$;
+revoke all on function receive_purchase_order(uuid, jsonb, text) from public, anon;
+grant execute on function receive_purchase_order(uuid, jsonb, text) to authenticated;
+
+-- 4. save_purchase_order: a line missing its product or quantity -------------------
+create or replace function save_purchase_order(
+  p_po_id     uuid,
+  p_vendor_id uuid,
+  p_lines     jsonb,
+  p_note      text
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_line      jsonb;
+  v_no        integer := 0;
+  v_product   products%rowtype;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_sku       text;
+  v_existing  po_lines%rowtype;
+  v_seen      uuid[] := '{}';
+  v_note      text := nullif(btrim(coalesce(p_note, '')), '');
+begin
+  perform require_purchasing_admin();
+
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0 then
+    raise exception 'Add at least one product to the order' using errcode = '22023';
+  end if;
+
+  select * into v_vendor from vendors where id = p_vendor_id;
+  if not found then
+    raise exception 'Choose a vendor for the order' using errcode = '22023';
+  end if;
+
+  if p_po_id is null then
+    if not v_vendor.is_active then
+      raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+    end if;
+    insert into purchase_orders (vendor_id, note) values (p_vendor_id, v_note)
+      returning * into v_po;
+  else
+    select * into v_po from purchase_orders where id = p_po_id for update;
+    if not found then
+      raise exception 'Purchase order not found' using errcode = 'P0002';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      raise exception 'PO-% is %; it can''t be changed', v_po.number, v_po.status using errcode = '22023';
+    end if;
+    if v_po.vendor_id <> p_vendor_id then
+      if exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received > 0) then
+        raise exception 'PO-% has items received from %; its vendor can''t change', v_po.number,
+          (select name from vendors where id = v_po.vendor_id) using errcode = '22023';
+      end if;
+      if not v_vendor.is_active then
+        raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+      end if;
+    end if;
+    update purchase_orders set vendor_id = p_vendor_id, note = v_note where id = v_po.id;
+  end if;
+
+  for v_line in select value from jsonb_array_elements(p_lines) loop
+    v_no := v_no + 1;
+    if jsonb_typeof(v_line) <> 'object' or jsonb_typeof(v_line -> 'product_id') is distinct from 'string' then
+      raise exception 'Line %: choose a product', v_no using errcode = '22023';
+    end if;
+    select * into v_product from products where id = (v_line ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'Line %: unknown product', v_no using errcode = '22023';
+    end if;
+    if v_product.id = any(v_seen) then
+      raise exception '% is on the order twice; put it on one line', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_product.id;
+
+    if jsonb_typeof(v_line -> 'qty') is distinct from 'number' then
+      raise exception 'Line %: enter a quantity', v_no using errcode = '22023';
+    end if;
+    v_qty := (v_line ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty <= 0 then
+      raise exception 'Line %: the quantity must be more than 0', v_no using errcode = '22023';
+    end if;
+    if v_product.is_serialized and v_qty <> trunc(v_qty) then
+      raise exception '% is tracked by unit; order whole units', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+
+    if v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') = 'number' then
+      v_cost := (v_line ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'Line %: the unit cost can''t be negative', v_no using errcode = '22023';
+      end if;
+    elsif v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') <> 'null' then
+      raise exception 'Line %: the unit cost must be a number', v_no using errcode = '22023';
+    else
+      v_cost := null;
+    end if;
+    v_sku := nullif(btrim(coalesce(v_line ->> 'vendor_sku', '')), '');
+
+    select * into v_existing from po_lines
+     where purchase_order_id = v_po.id and product_id = v_product.id
+     for update;
+    if found then
+      if v_qty < v_existing.qty_received then
+        raise exception '% of % have been received; the order can''t be for fewer',
+          trim_scale(v_existing.qty_received), trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+          using errcode = '22023';
+      end if;
+      update po_lines
+         set line_no = v_no, qty_ordered = v_qty, unit_cost = v_cost, vendor_sku = v_sku
+       where id = v_existing.id;
+    else
+      if not v_product.is_active then
+        raise exception '% is inactive; it can''t be added to an order',
+          trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+      end if;
+      insert into po_lines (purchase_order_id, line_no, product_id, vendor_sku, qty_ordered, unit_cost)
+      values (v_po.id, v_no, v_product.id, v_sku, v_qty, v_cost);
+    end if;
+  end loop;
+
+  -- Lines left off the list are removed, unless something has come in on them.
+  select l.* into v_existing from po_lines l
+   where l.purchase_order_id = v_po.id and not (l.product_id = any(v_seen)) and l.qty_received > 0
+   limit 1;
+  if found then
+    raise exception '% has been received on PO-%; it stays on the order',
+      (select trim(coalesce(brand || ' ', '') || name) from products where id = v_existing.product_id), v_po.number
+      using errcode = '22023';
+  end if;
+  delete from po_lines where purchase_order_id = v_po.id and not (product_id = any(v_seen));
+
+  return v_po.id;
+end;
+$$;
+revoke all on function save_purchase_order(uuid, uuid, jsonb, text) from public, anon;
+grant execute on function save_purchase_order(uuid, uuid, jsonb, text) to authenticated;
+
+-- >>> supabase/migrations/0122_reorder_suggestions.sql
+-- =============================================================================
+-- 0122_reorder_suggestions.sql — what to reorder, by vendor (AceStock, Phase 4C)
+--
+-- Adds report_reorder_suggestions(weeks, time_zone): every active product with
+-- a reorder point whose stock on hand, or available (on hand less string
+-- promised to open jobs), is at or below it. For each:
+--   • its default vendor (none → listed last, to pick one when ordering);
+--   • on hand, available and the reorder point;
+--   • on order: what's still open on sent or draft purchase orders;
+--   • sold over the last N weeks (whole days in the shop's time zone, less
+--     what came back);
+--   • a suggested quantity: enough to cover the reorder point plus N weeks of
+--     sales, less what's available and already on order (never below 0;
+--     rounded up to a whole unit). It's a starting point; the admin edits it.
+--
+-- Like the 4A reports: invoker rights, admins only. Re-runnable.
+-- =============================================================================
+
+create or replace function report_reorder_suggestions(p_weeks integer, p_time_zone text)
+returns table (
+  product_id     uuid,
+  product        text,
+  brand          text,
+  vendor_id      uuid,
+  vendor         text,
+  vendor_sku     text,
+  is_serialized  boolean,
+  cost           numeric,
+  reorder_point  integer,
+  on_hand        numeric,
+  available      numeric,
+  on_order       numeric,
+  sold           numeric,
+  suggested_qty  numeric
+)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_from timestamptz;
+begin
+  perform require_admin();
+  if p_weeks is null or p_weeks < 1 or p_weeks > 52 then
+    raise exception 'Choose between 1 and 52 weeks of sales' using errcode = '22023';
+  end if;
+  if p_time_zone is null or not is_time_zone(p_time_zone) then
+    raise exception 'Unknown time zone: %', p_time_zone using errcode = '22023';
+  end if;
+  -- From the start of the day N weeks ago, in the shop's time zone, to now.
+  v_from := (((now() at time zone p_time_zone)::date - p_weeks * 7)::timestamp) at time zone p_time_zone;
+
+  return query
+  with sold_qty as (
+    select sl.product_id as pid, sum(sl.qty)::numeric as qty
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where s.sold_at >= v_from and sl.product_id is not null
+     group by sl.product_id
+  ), returned_qty as (
+    select sl.product_id as pid, sum(rl.qty)::numeric as qty
+      from refund_lines rl
+      join refunds r on r.id = rl.refund_id
+      join sale_lines sl on sl.id = rl.sale_line_id
+     where r.refunded_at >= v_from and sl.product_id is not null
+     group by sl.product_id
+  ), ordered as (
+    select l.product_id as pid, sum(l.qty_ordered - l.qty_received) as qty
+      from po_lines l
+      join purchase_orders o on o.id = l.purchase_order_id
+     where o.status in ('draft', 'sent')
+     group by l.product_id
+  ), low as (
+    select p.id, p.brand, p.name, p.vendor_id, p.vendor_sku, p.is_serialized, p.cost, p.reorder_point,
+           pa.on_hand, pa.available,
+           coalesce(o.qty, 0) as on_order,
+           greatest(coalesce(sq.qty, 0) - coalesce(rq.qty, 0), 0) as sold
+      from products p
+      join product_available pa on pa.product_id = p.id
+      left join ordered o on o.pid = p.id
+      left join sold_qty sq on sq.pid = p.id
+      left join returned_qty rq on rq.pid = p.id
+     where p.is_active
+       and p.reorder_point is not null
+       and (pa.on_hand <= p.reorder_point or pa.available <= p.reorder_point)
+  )
+  select l.id,
+         trim(coalesce(l.brand, '') || ' ' || l.name),
+         nullif(trim(l.brand), ''),
+         l.vendor_id,
+         v.name,
+         l.vendor_sku,
+         l.is_serialized,
+         l.cost,
+         l.reorder_point,
+         l.on_hand,
+         l.available,
+         l.on_order,
+         l.sold,
+         greatest(ceil(l.reorder_point + l.sold - l.available - l.on_order), 0)
+    from low l
+    left join vendors v on v.id = l.vendor_id
+   order by v.name nulls last, l.vendor_id, l.brand nulls last, l.name, l.id;
+end;
+$$;
+revoke all on function report_reorder_suggestions(integer, text) from public, anon;
+grant execute on function report_reorder_suggestions(integer, text) to authenticated;
+
+-- >>> supabase/migrations/0123_purchase_order_email.sql
+-- =============================================================================
+-- 0123_purchase_order_email.sql — emailing a purchase order to its vendor
+-- (AceStock, Phase 4C)
+--
+-- Adds:
+--   1. notifications.kind 'purchase_order' and notifications.purchase_order_id,
+--      so an emailed order goes through the same queue, log and sender as
+--      receipts (the send-notifications function sends any queued email).
+--   2. purchase_order_email_content(order) — the order as an email, in HTML and
+--      plain text: shop name and address, PO number and date, vendor, the
+--      shop's account number and terms, each line (vendor SKU, product, qty,
+--      unit cost, total), the order total and its note. Same layout as the
+--      printed order.
+--   3. queue_purchase_order_email(order, to) — admins: queue the email to the
+--      vendor (or another address) and mark a draft sent. A draft or sent
+--      order can be emailed; at most 5 times an hour per order.
+--
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. The queue takes purchase orders ------------------------------------------------
+alter table notifications drop constraint if exists notifications_kind_check;
+alter table notifications add constraint notifications_kind_check
+  check (kind in ('job_ready', 'receipt', 'purchase_order'));
+alter table notifications add column if not exists purchase_order_id uuid references purchase_orders (id) on delete set null;
+create index if not exists notifications_purchase_order_idx on notifications (purchase_order_id, created_at desc)
+  where purchase_order_id is not null;
+comment on column notifications.purchase_order_id is 'The purchase order this email sent to a vendor (0123)';
+
+-- 2. The order as an email -------------------------------------------------------------
+create or replace function purchase_order_email_content(p_po_id uuid)
+returns jsonb
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_settings  settings%rowtype;
+  v_zone      text;
+  v_label     text;
+  v_date      text;
+  v_address   text[];
+  v_details   text[][] := '{}';  -- {label, value}
+  v_line      record;
+  v_total     numeric := 0;
+  v_any_cost  boolean := false;
+  v_rows_html text := '';
+  v_text      text[] := '{}';
+  v_html      text;
+  i           integer;
+begin
+  select * into v_po from purchase_orders where id = p_po_id;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  select * into v_vendor from vendors where id = v_po.vendor_id;
+  select * into v_settings from settings where id;
+  v_zone := coalesce(v_settings.time_zone, 'UTC');
+  v_label := 'PO-' || v_po.number;
+  v_date := to_char(coalesce(v_po.sent_at, now()) at time zone v_zone, 'Mon FMDD, YYYY');
+
+  select coalesce(array_agg(btrim(l) order by n), '{}') into v_address
+    from unnest(string_to_array(coalesce(v_settings.shop_address, ''), E'\n')) with ordinality as a(l, n)
+   where btrim(l) <> '';
+
+  v_details := array[array['Vendor', v_vendor.name]];
+  if v_vendor.account_number is not null then
+    v_details := v_details || array[array['Our account', v_vendor.account_number]];
+  end if;
+  if v_vendor.terms is not null then
+    v_details := v_details || array[array['Terms', v_vendor.terms]];
+  end if;
+
+  -- Header (text).
+  v_text := v_text
+    || coalesce(nullif(btrim(v_settings.shop_name), ''), 'Purchase order')
+    || v_address
+    || ''::text
+    || ('Purchase order ' || v_label)
+    || v_date;
+  for i in 1 .. array_length(v_details, 1) loop
+    v_text := v_text || (v_details[i][1] || ': ' || v_details[i][2]);
+  end loop;
+  v_text := v_text || ''::text;
+
+  for v_line in
+    select l.*, trim(coalesce(p.brand || ' ', '') || p.name) as product
+      from po_lines l
+      join products p on p.id = l.product_id
+     where l.purchase_order_id = p_po_id
+     order by l.line_no
+  loop
+    if v_line.unit_cost is not null then
+      v_any_cost := true;
+      v_total := v_total + v_line.qty_ordered * v_line.unit_cost;
+    end if;
+    v_rows_html := v_rows_html || format(
+      E'<tr style="border-bottom:1px solid #ddd;"><td style="padding:4px 8px 4px 0;font-family:monospace;">%s</td>'
+      || '<td style="padding:4px 8px 4px 0;">%s</td><td style="padding:4px 0;text-align:right;">%s</td>'
+      || '<td style="padding:4px 0 4px 8px;text-align:right;">%s</td><td style="padding:4px 0 4px 8px;text-align:right;">%s</td></tr>\n',
+      coalesce(html_escape(v_line.vendor_sku), ''),
+      html_escape(v_line.product),
+      trim_scale(v_line.qty_ordered),
+      coalesce(receipt_dollars(v_line.unit_cost), ''),
+      coalesce(receipt_dollars(v_line.qty_ordered * v_line.unit_cost), ''));
+    v_text := v_text || (
+      trim_scale(v_line.qty_ordered) || ' × ' || v_line.product
+      || coalesce(' (' || v_line.vendor_sku || ')', '')
+      || coalesce(' @ ' || receipt_dollars(v_line.unit_cost), ''));
+  end loop;
+
+  if v_any_cost then
+    v_text := v_text || ''::text || ('Total: ' || receipt_dollars(v_total));
+  end if;
+  if v_po.note is not null then
+    v_text := v_text || ''::text || ('Note: ' || v_po.note);
+  end if;
+
+  v_html := format(
+    E'<!doctype html>\n'
+    || E'<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Purchase order %s</title></head>\n'
+    || E'<body style="margin:0;padding:16px;background:#ffffff;color:#000000;font-family:Helvetica,Arial,sans-serif;font-size:14px;">\n'
+    || E'<div style="max-width:720px;margin:0 auto;">\n'
+    || E'<table role="presentation" style="width:100%%;border-collapse:collapse;margin-bottom:20px;"><tr>\n'
+    || E'<td style="vertical-align:top;">%s%s</td>\n'
+    || E'<td style="vertical-align:top;text-align:right;"><div style="font-size:18px;font-weight:bold;">Purchase order %s</div><div>%s</div></td>\n'
+    || E'</tr></table>\n'
+    || E'<table role="presentation" style="border-collapse:collapse;margin-bottom:16px;">%s</table>\n'
+    || E'<table style="width:100%%;border-collapse:collapse;">\n'
+    || E'<thead><tr style="border-bottom:1px solid #000;text-align:left;">'
+    || '<th style="padding:4px 8px 4px 0;">Vendor SKU</th><th style="padding:4px 8px 4px 0;">Item</th>'
+    || '<th style="padding:4px 0;text-align:right;">Qty</th><th style="padding:4px 0 4px 8px;text-align:right;">Unit cost</th>'
+    || E'<th style="padding:4px 0 4px 8px;text-align:right;">Total</th></tr></thead>\n'
+    || E'<tbody>\n%s</tbody></table>\n%s%s</div>\n</body></html>',
+    html_escape(v_label),
+    coalesce('<h1 style="font-size:22px;margin:0 0 4px;">' || html_escape(nullif(btrim(v_settings.shop_name), '')) || '</h1>', ''),
+    (select coalesce(string_agg('<div>' || html_escape(l) || '</div>', '' order by n), '')
+       from unnest(v_address) with ordinality as a(l, n)),
+    html_escape(v_label),
+    html_escape(v_date),
+    (select string_agg('<tr><td style="padding:2px 12px 2px 0;color:#555;">' || html_escape(v_details[n][1])
+                       || '</td><td style="padding:2px 0;font-weight:bold;">' || html_escape(v_details[n][2]) || '</td></tr>', ''
+                       order by n)
+       from generate_series(1, array_length(v_details, 1)) as n),
+    v_rows_html,
+    case when v_any_cost then
+      '<p style="text-align:right;font-weight:bold;margin:12px 0 0;">Total ' || receipt_dollars(v_total) || E'</p>\n'
+    else '' end,
+    coalesce('<p style="white-space:pre-line;border-top:1px solid #000;margin-top:16px;padding-top:8px;">'
+             || html_escape(v_po.note) || E'</p>\n', ''));
+
+  return jsonb_build_object('text', array_to_string(v_text, E'\n'), 'html', v_html);
+end;
+$$;
+revoke all on function purchase_order_email_content(uuid) from public, anon, authenticated;
+
+-- 3. queue_purchase_order_email ------------------------------------------------------
+create or replace function queue_purchase_order_email(p_po_id uuid, p_to text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_to       text := btrim(coalesce(p_to, ''));
+  v_po       purchase_orders%rowtype;
+  v_shop     text;
+  v_recent   integer;
+  v_content  jsonb;
+  v_id       uuid;
+begin
+  perform require_purchasing_admin();
+  if not is_valid_email(v_to) then
+    raise exception 'Enter a valid email address for the vendor' using errcode = '22023';
+  end if;
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status not in ('draft', 'sent') then
+    raise exception 'PO-% is %; it can''t be emailed', v_po.number, v_po.status using errcode = '22023';
+  end if;
+  select count(*) into v_recent
+    from notifications
+   where purchase_order_id = p_po_id and created_at > now() - interval '1 hour';
+  if v_recent >= 5 then
+    raise exception 'PO-% was already emailed 5 times in the last hour; try again later', v_po.number
+      using errcode = '22023';
+  end if;
+
+  -- Emailing a draft sends it: mark it first, so the email shows the sent date.
+  if v_po.status = 'draft' then
+    update purchase_orders set status = 'sent', sent_at = now(), sent_by = auth.uid() where id = v_po.id;
+  end if;
+
+  select nullif(btrim(shop_name), '') into v_shop from settings where id;
+  v_content := purchase_order_email_content(p_po_id);
+  insert into notifications (kind, channel, purchase_order_id, to_address, subject, body, html)
+  values ('purchase_order', 'email', p_po_id, v_to,
+          format('Purchase order PO-%s%s', v_po.number, coalesce(' from ' || v_shop, '')),
+          v_content ->> 'text', v_content ->> 'html')
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+revoke all on function queue_purchase_order_email(uuid, text) from public, anon;
+grant execute on function queue_purchase_order_email(uuid, text) to authenticated;
+
+-- >>> supabase/migrations/0124_reorder_counts_job_string.sql
+-- =============================================================================
+-- 0124_reorder_counts_job_string.sql — reorder suggestions count string used on
+-- jobs, and say whether the vendor is active (AceStock, Phase 4C review)
+--
+-- Before:
+--   • "Sold" counted only sale lines. A string job's sale line has no product;
+--     its string leaves stock as a 'consume' entry when the job is completed, so
+--     reels used for stringing looked unsold and were under-suggested.
+--   • An inactive default vendor's group offered "Start a purchase order",
+--     which could only fail (new orders refuse inactive vendors).
+-- Now:
+--   1. Sold = sales less returns, plus string used on jobs, over the window.
+--   2. The report returns vendor_is_active, so the screen asks for a vendor.
+-- report_reorder_suggestions is otherwise as in 0122. Its columns change, so it
+-- is dropped and created again. Re-runnable.
+-- =============================================================================
+
+drop function if exists report_reorder_suggestions(integer, text);
+
+create or replace function report_reorder_suggestions(p_weeks integer, p_time_zone text)
+returns table (
+  product_id     uuid,
+  product        text,
+  brand          text,
+  vendor_id      uuid,
+  vendor         text,
+  vendor_is_active boolean,
+  vendor_sku     text,
+  is_serialized  boolean,
+  cost           numeric,
+  reorder_point  integer,
+  on_hand        numeric,
+  available      numeric,
+  on_order       numeric,
+  sold           numeric,
+  suggested_qty  numeric
+)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_from timestamptz;
+begin
+  perform require_admin();
+  if p_weeks is null or p_weeks < 1 or p_weeks > 52 then
+    raise exception 'Choose between 1 and 52 weeks of sales' using errcode = '22023';
+  end if;
+  if p_time_zone is null or not is_time_zone(p_time_zone) then
+    raise exception 'Unknown time zone: %', p_time_zone using errcode = '22023';
+  end if;
+  -- From the start of the day N weeks ago, in the shop's time zone, to now.
+  v_from := (((now() at time zone p_time_zone)::date - p_weeks * 7)::timestamp) at time zone p_time_zone;
+
+  return query
+  with sold_qty as (
+    select sl.product_id as pid, sum(sl.qty)::numeric as qty
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where s.sold_at >= v_from and sl.product_id is not null
+     group by sl.product_id
+  ), returned_qty as (
+    select sl.product_id as pid, sum(rl.qty)::numeric as qty
+      from refund_lines rl
+      join refunds r on r.id = rl.refund_id
+      join sale_lines sl on sl.id = rl.sale_line_id
+     where r.refunded_at >= v_from and sl.product_id is not null
+     group by sl.product_id
+  ), consumed_qty as (
+    -- String used on string jobs leaves stock as a 'consume' entry, not a sale line.
+    select t.product_id as pid, -sum(t.qty)::numeric as qty
+      from inventory_txns t
+     where t.txn_type = 'consume' and t.created_at >= v_from
+     group by t.product_id
+  ), ordered as (
+    select l.product_id as pid, sum(l.qty_ordered - l.qty_received) as qty
+      from po_lines l
+      join purchase_orders o on o.id = l.purchase_order_id
+     where o.status in ('draft', 'sent')
+     group by l.product_id
+  ), low as (
+    select p.id, p.brand, p.name, p.vendor_id, p.vendor_sku, p.is_serialized, p.cost, p.reorder_point,
+           pa.on_hand, pa.available,
+           coalesce(o.qty, 0) as on_order,
+           greatest(coalesce(sq.qty, 0) - coalesce(rq.qty, 0), 0) + greatest(coalesce(cq.qty, 0), 0) as sold
+      from products p
+      join product_available pa on pa.product_id = p.id
+      left join ordered o on o.pid = p.id
+      left join sold_qty sq on sq.pid = p.id
+      left join returned_qty rq on rq.pid = p.id
+      left join consumed_qty cq on cq.pid = p.id
+     where p.is_active
+       and p.reorder_point is not null
+       and (pa.on_hand <= p.reorder_point or pa.available <= p.reorder_point)
+  )
+  select l.id,
+         trim(coalesce(l.brand, '') || ' ' || l.name),
+         nullif(trim(l.brand), ''),
+         l.vendor_id,
+         v.name,
+         v.is_active,
+         l.vendor_sku,
+         l.is_serialized,
+         l.cost,
+         l.reorder_point,
+         l.on_hand,
+         l.available,
+         l.on_order,
+         l.sold,
+         greatest(ceil(l.reorder_point + l.sold - l.available - l.on_order), 0)
+    from low l
+    left join vendors v on v.id = l.vendor_id
+   order by v.name nulls last, l.vendor_id, l.brand nulls last, l.name, l.id;
+end;
+$$;
+revoke all on function report_reorder_suggestions(integer, text) from public, anon;
+grant execute on function report_reorder_suggestions(integer, text) to authenticated;
+
+-- >>> supabase/migrations/0125_purchase_order_email_review_fixes.sql
+-- =============================================================================
+-- 0125_purchase_order_email_review_fixes.sql — resending and stale purchase
+-- order emails (AceStock, Phase 4C review)
+--
+-- Before:
+--   • Send again on a purchase order email only needed staff access: it skipped
+--     the admin rule, the order's status and its 5-an-hour cap, and re-sent the
+--     email as first written.
+--   • The send-time check only looked at ready notices, so an order cancelled or
+--     closed in the minutes before the sender ran was still emailed.
+--   • The printed order names the vendor's contact; the email didn't.
+-- Now:
+--   1. resend_notification (as in 0088): a purchase order email is resent only by
+--      an admin, only while the order is a draft or sent, within its 5 an hour,
+--      and with the email rebuilt from the order as it is now.
+--   2. notification_stale_reason(message): the ready-notice checks as before,
+--      plus "the order was cancelled/closed". claim_notifications (as in 0106)
+--      calls it instead of job_ready_stale_reason.
+--   3. purchase_order_email_content (as in 0123) adds "Attention: <contact>".
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Resending -------------------------------------------------------------------
+create or replace function resend_notification(p_id uuid)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_row      notifications%rowtype;
+  v_customer customers%rowtype;
+  v_status   text;
+  v_to       text;
+  v_finished boolean;
+  v_po       purchase_orders%rowtype;
+  v_content  jsonb;
+begin
+  perform require_staff();
+  select * into v_row from notifications where id = p_id for update;
+  if not found then
+    raise exception 'Unknown message %', p_id;
+  end if;
+  if v_row.status = 'sent' then
+    raise exception 'This message was already sent';
+  end if;
+  if v_row.status = 'sending' and v_row.sending_at >= now() - interval '10 minutes' then
+    raise exception 'This message is being sent now; try again in a few minutes';
+  end if;
+  v_finished := v_row.status in ('failed', 'skipped');
+  v_to := v_row.to_address;
+
+  if v_row.kind = 'job_ready' then
+    select status into v_status from string_jobs where id = v_row.string_job_id;
+    if v_status is null then
+      raise exception 'The job was deleted, so there''s nothing to tell the customer';
+    end if;
+    if v_status <> 'complete' then
+      raise exception 'The job is %, so the ready message can''t be sent', v_status;
+    end if;
+    select * into v_customer from customers where id = v_row.customer_id;
+    if not found or not v_customer.is_active then
+      raise exception 'This customer is inactive, so they aren''t sent messages';
+    end if;
+    if v_row.channel = 'email' then
+      if not v_customer.email_opt_in or not is_valid_email(v_customer.email) then
+        raise exception '% has opted out of emails', v_customer.first_name;
+      end if;
+      v_to := btrim(v_customer.email);
+    else
+      if not v_customer.sms_opt_in or phone_e164(v_customer.phone_number) is null then
+        raise exception '% has opted out of texts', v_customer.first_name;
+      end if;
+      v_to := phone_e164(v_customer.phone_number);
+    end if;
+  end if;
+
+  -- A purchase order email (0125): admins only, while the order is a draft or
+  -- sent, within the order's 5 an hour, and rebuilt from the order as it is now.
+  if v_row.kind = 'purchase_order' then
+    perform require_purchasing_admin();
+    select * into v_po from purchase_orders where id = v_row.purchase_order_id;
+    if not found then
+      raise exception 'The purchase order was deleted, so there''s nothing to send';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      raise exception 'PO-% is %; it can''t be emailed', v_po.number, v_po.status using errcode = '22023';
+    end if;
+    -- Each email to the order in the last hour, and each time it was sent again.
+    if (select coalesce(sum(1 + resend_count), 0) from notifications
+         where purchase_order_id = v_po.id
+           and greatest(created_at, coalesce(finished_at, created_at)) > now() - interval '1 hour') >= 5 then
+      raise exception 'PO-% was already emailed 5 times in the last hour; try again later', v_po.number
+        using errcode = '22023';
+    end if;
+    v_content := purchase_order_email_content(v_po.id);
+    update notifications set body = v_content ->> 'text', html = v_content ->> 'html' where id = p_id;
+  end if;
+
+  -- A finished message is a new send (new key); a waiting or stuck one is the
+  -- same send, so if it did go out, the email service drops the repeat.
+  update notifications
+     set status = 'queued', to_address = v_to, error = null, provider_id = null,
+         sending_at = null, finished_at = null, attempts = 0,
+         resend_count = resend_count + case when v_finished then 1 else 0 end
+   where id = p_id;
+  return p_id;
+end;
+$$;
+revoke all on function resend_notification(uuid) from public, anon;
+grant execute on function resend_notification(uuid) to authenticated;
+
+-- 2. Stale messages at send time ----------------------------------------------------
+create or replace function notification_stale_reason(p_message notifications)
+returns text
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_po purchase_orders%rowtype;
+begin
+  if p_message.kind = 'purchase_order' then
+    select * into v_po from purchase_orders where id = p_message.purchase_order_id;
+    if not found then
+      return 'The purchase order was deleted, so the email wasn''t sent';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      return format('PO-%s was %s, so the email wasn''t sent', v_po.number, v_po.status);
+    end if;
+    return null;
+  end if;
+  return job_ready_stale_reason(p_message);
+end;
+$$;
+revoke all on function notification_stale_reason(notifications) from public, anon, authenticated;
+
+create or replace function claim_notifications(
+  p_string_job_id uuid default null,
+  p_sale_id       uuid default null,
+  p_limit         integer default 20,
+  p_id            uuid default null
+)
+returns setof notifications
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_row    notifications%rowtype;
+  v_reason text;
+begin
+  for v_row in
+    select n.*
+      from notifications n
+     where (n.status = 'queued' or (n.status = 'sending' and n.sending_at < now() - interval '10 minutes'))
+       and (p_string_job_id is null or n.string_job_id = p_string_job_id)
+       and (p_sale_id is null or n.sale_id = p_sale_id)
+       and (p_id is null or n.id = p_id)
+     order by n.created_at
+     limit least(greatest(coalesce(p_limit, 20), 1), 100)
+     for update skip locked
+  loop
+    if v_row.attempts >= notification_max_attempts() then
+      update notifications
+         set status = 'failed', finished_at = now(),
+             error = format('Gave up after %s tries; use Send again to try once more', v_row.attempts)
+       where id = v_row.id
+      returning * into v_row;
+      -- Returned so the sender can tell staff (0106); it isn't sent.
+      return next v_row;
+      continue;
+    end if;
+    v_reason := notification_stale_reason(v_row);
+    if v_reason is not null then
+      update notifications
+         set status = 'skipped', finished_at = now(), error = v_reason
+       where id = v_row.id
+      returning * into v_row;
+      -- Returned so the sender can tell staff why (0106); it isn't sent.
+      return next v_row;
+      continue;
+    end if;
+    update notifications
+       set status = 'sending', sending_at = now(), attempts = attempts + 1, error = null
+     where id = v_row.id
+    returning * into v_row;
+    return next v_row;
+  end loop;
+end;
+$$;
+revoke all on function claim_notifications(uuid, uuid, integer, uuid) from public, anon, authenticated;
+grant execute on function claim_notifications(uuid, uuid, integer, uuid) to service_role;
+
+-- 3. The email names the vendor's contact ------------------------------------------
+create or replace function purchase_order_email_content(p_po_id uuid)
+returns jsonb
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_settings  settings%rowtype;
+  v_zone      text;
+  v_label     text;
+  v_date      text;
+  v_address   text[];
+  v_details   text[][] := '{}';  -- {label, value}
+  v_line      record;
+  v_total     numeric := 0;
+  v_any_cost  boolean := false;
+  v_rows_html text := '';
+  v_text      text[] := '{}';
+  v_html      text;
+  i           integer;
+begin
+  select * into v_po from purchase_orders where id = p_po_id;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  select * into v_vendor from vendors where id = v_po.vendor_id;
+  select * into v_settings from settings where id;
+  v_zone := coalesce(v_settings.time_zone, 'UTC');
+  v_label := 'PO-' || v_po.number;
+  v_date := to_char(coalesce(v_po.sent_at, now()) at time zone v_zone, 'Mon FMDD, YYYY');
+
+  select coalesce(array_agg(btrim(l) order by n), '{}') into v_address
+    from unnest(string_to_array(coalesce(v_settings.shop_address, ''), E'\n')) with ordinality as a(l, n)
+   where btrim(l) <> '';
+
+  v_details := array[array['Vendor', v_vendor.name]];
+  if v_vendor.contact_name is not null then
+    v_details := v_details || array[array['Attention', v_vendor.contact_name]];
+  end if;
+  if v_vendor.account_number is not null then
+    v_details := v_details || array[array['Our account', v_vendor.account_number]];
+  end if;
+  if v_vendor.terms is not null then
+    v_details := v_details || array[array['Terms', v_vendor.terms]];
+  end if;
+
+  -- Header (text).
+  v_text := v_text
+    || coalesce(nullif(btrim(v_settings.shop_name), ''), 'Purchase order')
+    || v_address
+    || ''::text
+    || ('Purchase order ' || v_label)
+    || v_date;
+  for i in 1 .. array_length(v_details, 1) loop
+    v_text := v_text || (v_details[i][1] || ': ' || v_details[i][2]);
+  end loop;
+  v_text := v_text || ''::text;
+
+  for v_line in
+    select l.*, trim(coalesce(p.brand || ' ', '') || p.name) as product
+      from po_lines l
+      join products p on p.id = l.product_id
+     where l.purchase_order_id = p_po_id
+     order by l.line_no
+  loop
+    if v_line.unit_cost is not null then
+      v_any_cost := true;
+      v_total := v_total + v_line.qty_ordered * v_line.unit_cost;
+    end if;
+    v_rows_html := v_rows_html || format(
+      E'<tr style="border-bottom:1px solid #ddd;"><td style="padding:4px 8px 4px 0;font-family:monospace;">%s</td>'
+      || '<td style="padding:4px 8px 4px 0;">%s</td><td style="padding:4px 0;text-align:right;">%s</td>'
+      || '<td style="padding:4px 0 4px 8px;text-align:right;">%s</td><td style="padding:4px 0 4px 8px;text-align:right;">%s</td></tr>\n',
+      coalesce(html_escape(v_line.vendor_sku), ''),
+      html_escape(v_line.product),
+      trim_scale(v_line.qty_ordered),
+      coalesce(receipt_dollars(v_line.unit_cost), ''),
+      coalesce(receipt_dollars(v_line.qty_ordered * v_line.unit_cost), ''));
+    v_text := v_text || (
+      trim_scale(v_line.qty_ordered) || ' × ' || v_line.product
+      || coalesce(' (' || v_line.vendor_sku || ')', '')
+      || coalesce(' @ ' || receipt_dollars(v_line.unit_cost), ''));
+  end loop;
+
+  if v_any_cost then
+    v_text := v_text || ''::text || ('Total: ' || receipt_dollars(v_total));
+  end if;
+  if v_po.note is not null then
+    v_text := v_text || ''::text || ('Note: ' || v_po.note);
+  end if;
+
+  v_html := format(
+    E'<!doctype html>\n'
+    || E'<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Purchase order %s</title></head>\n'
+    || E'<body style="margin:0;padding:16px;background:#ffffff;color:#000000;font-family:Helvetica,Arial,sans-serif;font-size:14px;">\n'
+    || E'<div style="max-width:720px;margin:0 auto;">\n'
+    || E'<table role="presentation" style="width:100%%;border-collapse:collapse;margin-bottom:20px;"><tr>\n'
+    || E'<td style="vertical-align:top;">%s%s</td>\n'
+    || E'<td style="vertical-align:top;text-align:right;"><div style="font-size:18px;font-weight:bold;">Purchase order %s</div><div>%s</div></td>\n'
+    || E'</tr></table>\n'
+    || E'<table role="presentation" style="border-collapse:collapse;margin-bottom:16px;">%s</table>\n'
+    || E'<table style="width:100%%;border-collapse:collapse;">\n'
+    || E'<thead><tr style="border-bottom:1px solid #000;text-align:left;">'
+    || '<th style="padding:4px 8px 4px 0;">Vendor SKU</th><th style="padding:4px 8px 4px 0;">Item</th>'
+    || '<th style="padding:4px 0;text-align:right;">Qty</th><th style="padding:4px 0 4px 8px;text-align:right;">Unit cost</th>'
+    || E'<th style="padding:4px 0 4px 8px;text-align:right;">Total</th></tr></thead>\n'
+    || E'<tbody>\n%s</tbody></table>\n%s%s</div>\n</body></html>',
+    html_escape(v_label),
+    coalesce('<h1 style="font-size:22px;margin:0 0 4px;">' || html_escape(nullif(btrim(v_settings.shop_name), '')) || '</h1>', ''),
+    (select coalesce(string_agg('<div>' || html_escape(l) || '</div>', '' order by n), '')
+       from unnest(v_address) with ordinality as a(l, n)),
+    html_escape(v_label),
+    html_escape(v_date),
+    (select string_agg('<tr><td style="padding:2px 12px 2px 0;color:#555;">' || html_escape(v_details[n][1])
+                       || '</td><td style="padding:2px 0;font-weight:bold;">' || html_escape(v_details[n][2]) || '</td></tr>', ''
+                       order by n)
+       from generate_series(1, array_length(v_details, 1)) as n),
+    v_rows_html,
+    case when v_any_cost then
+      '<p style="text-align:right;font-weight:bold;margin:12px 0 0;">Total ' || receipt_dollars(v_total) || E'</p>\n'
+    else '' end,
+    coalesce('<p style="white-space:pre-line;border-top:1px solid #000;margin-top:16px;padding-top:8px;">'
+             || html_escape(v_po.note) || E'</p>\n', ''));
+
+  return jsonb_build_object('text', array_to_string(v_text, E'\n'), 'html', v_html);
+end;
+$$;
+revoke all on function purchase_order_email_content(uuid) from public, anon, authenticated;
+
+-- >>> supabase/migrations/0126_purchase_order_hardening.sql
+-- =============================================================================
+-- 0126_purchase_order_hardening.sql — purchase orders and receiving after the
+-- 4C review (AceStock, Phase 4C review)
+--
+-- Before:
+--   • An edit that cut a sent order down to what had already come in left it
+--     "sent" with nothing open; Receive then failed with "Enter what arrived".
+--   • Two deliveries at once could deadlock updating product costs in the
+--     order their lines were sent.
+--   • Malformed input gave raw database errors: a bad id, a cost or quantity too
+--     large, a vendor SKU or note too long. A barcode or SKU that wasn't text was
+--     turned into text ('true' became a barcode). The same barcode on two racquet
+--     lines failed with a vague duplicate error.
+--   • A product on a purchase order could switch to unit tracking.
+-- Now:
+--   1. is_uuid(text): whether a text is an id.
+--   2. save_purchase_order (as in 0121): clear messages for those inputs, and a
+--      sent order with nothing open closes itself.
+--   3. receive_purchase_order (as in 0121): locks the order's products in id
+--      order first; clear messages for those inputs; names a barcode scanned for
+--      two lines.
+--   4. product_has_stock_history (as in 0045): a product on a purchase order has
+--      history, so it can't switch between counted and unit tracking.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. is_uuid -----------------------------------------------------------------------
+create or replace function is_uuid(p_text text)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select coalesce(p_text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', false);
+$$;
+revoke all on function is_uuid(text) from public, anon, authenticated;
+
+-- 2. save_purchase_order -------------------------------------------------------------
+create or replace function save_purchase_order(
+  p_po_id     uuid,
+  p_vendor_id uuid,
+  p_lines     jsonb,
+  p_note      text
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_line      jsonb;
+  v_no        integer := 0;
+  v_product   products%rowtype;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_sku       text;
+  v_existing  po_lines%rowtype;
+  v_seen      uuid[] := '{}';
+  v_note      text := nullif(btrim(coalesce(p_note, '')), '');
+begin
+  perform require_purchasing_admin();
+  if char_length(v_note) > 1000 then
+    raise exception 'Keep the note to 1,000 characters' using errcode = '22023';
+  end if;
+
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0 then
+    raise exception 'Add at least one product to the order' using errcode = '22023';
+  end if;
+
+  select * into v_vendor from vendors where id = p_vendor_id;
+  if not found then
+    raise exception 'Choose a vendor for the order' using errcode = '22023';
+  end if;
+
+  if p_po_id is null then
+    if not v_vendor.is_active then
+      raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+    end if;
+    insert into purchase_orders (vendor_id, note) values (p_vendor_id, v_note)
+      returning * into v_po;
+  else
+    select * into v_po from purchase_orders where id = p_po_id for update;
+    if not found then
+      raise exception 'Purchase order not found' using errcode = 'P0002';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      raise exception 'PO-% is %; it can''t be changed', v_po.number, v_po.status using errcode = '22023';
+    end if;
+    if v_po.vendor_id <> p_vendor_id then
+      if exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received > 0) then
+        raise exception 'PO-% has items received from %; its vendor can''t change', v_po.number,
+          (select name from vendors where id = v_po.vendor_id) using errcode = '22023';
+      end if;
+      if not v_vendor.is_active then
+        raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+      end if;
+    end if;
+    update purchase_orders set vendor_id = p_vendor_id, note = v_note where id = v_po.id;
+  end if;
+
+  for v_line in select value from jsonb_array_elements(p_lines) loop
+    v_no := v_no + 1;
+    if jsonb_typeof(v_line) <> 'object' or jsonb_typeof(v_line -> 'product_id') is distinct from 'string'
+       or not is_uuid(v_line ->> 'product_id') then
+      raise exception 'Line %: choose a product', v_no using errcode = '22023';
+    end if;
+    select * into v_product from products where id = (v_line ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'Line %: unknown product', v_no using errcode = '22023';
+    end if;
+    if v_product.id = any(v_seen) then
+      raise exception '% is on the order twice; put it on one line', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_product.id;
+
+    if jsonb_typeof(v_line -> 'qty') is distinct from 'number' then
+      raise exception 'Line %: enter a quantity', v_no using errcode = '22023';
+    end if;
+    v_qty := (v_line ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty <= 0 then
+      raise exception 'Line %: the quantity must be more than 0', v_no using errcode = '22023';
+    end if;
+    if v_qty > 99999 then
+      raise exception 'Line %: the quantity can be at most 99,999', v_no using errcode = '22023';
+    end if;
+    if v_product.is_serialized and v_qty <> trunc(v_qty) then
+      raise exception '% is tracked by unit; order whole units', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+
+    if v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') = 'number' then
+      v_cost := (v_line ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'Line %: the unit cost can''t be negative', v_no using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'Line %: that unit cost is too large', v_no using errcode = '22023';
+      end if;
+    elsif v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') <> 'null' then
+      raise exception 'Line %: the unit cost must be a number', v_no using errcode = '22023';
+    else
+      v_cost := null;
+    end if;
+    if v_line ? 'vendor_sku' and jsonb_typeof(v_line -> 'vendor_sku') not in ('string', 'null') then
+      raise exception 'Line %: the vendor SKU must be text', v_no using errcode = '22023';
+    end if;
+    v_sku := nullif(btrim(coalesce(v_line ->> 'vendor_sku', '')), '');
+    if char_length(v_sku) > 60 then
+      raise exception 'Line %: keep the vendor SKU to 60 characters', v_no using errcode = '22023';
+    end if;
+
+    select * into v_existing from po_lines
+     where purchase_order_id = v_po.id and product_id = v_product.id
+     for update;
+    if found then
+      if v_qty < v_existing.qty_received then
+        raise exception '% of % have been received; the order can''t be for fewer',
+          trim_scale(v_existing.qty_received), trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+          using errcode = '22023';
+      end if;
+      update po_lines
+         set line_no = v_no, qty_ordered = v_qty, unit_cost = v_cost, vendor_sku = v_sku
+       where id = v_existing.id;
+    else
+      if not v_product.is_active then
+        raise exception '% is inactive; it can''t be added to an order',
+          trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+      end if;
+      insert into po_lines (purchase_order_id, line_no, product_id, vendor_sku, qty_ordered, unit_cost)
+      values (v_po.id, v_no, v_product.id, v_sku, v_qty, v_cost);
+    end if;
+  end loop;
+
+  -- Lines left off the list are removed, unless something has come in on them.
+  select l.* into v_existing from po_lines l
+   where l.purchase_order_id = v_po.id and not (l.product_id = any(v_seen)) and l.qty_received > 0
+   limit 1;
+  if found then
+    raise exception '% has been received on PO-%; it stays on the order',
+      (select trim(coalesce(brand || ' ', '') || name) from products where id = v_existing.product_id), v_po.number
+      using errcode = '22023';
+  end if;
+  delete from po_lines where purchase_order_id = v_po.id and not (product_id = any(v_seen));
+
+  -- A sent order cut down to what's already in has nothing left to wait for (0126).
+  if v_po.status = 'sent'
+     and not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_po.id;
+end;
+$$;
+revoke all on function save_purchase_order(uuid, uuid, jsonb, text) from public, anon;
+grant execute on function save_purchase_order(uuid, uuid, jsonb, text) to authenticated;
+
+-- 3. receive_purchase_order ----------------------------------------------------------
+create or replace function receive_purchase_order(p_po_id uuid, p_lines jsonb, p_note text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_receipt   uuid;
+  v_el        jsonb;
+  v_line      po_lines%rowtype;
+  v_product   products%rowtype;
+  v_name      text;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_open      numeric;
+  v_code      text;
+  v_codes     text[];
+  v_txn       uuid;
+  v_seen      uuid[] := '{}';
+  v_all_codes text[] := '{}';
+  v_count     integer := 0;
+begin
+  perform require_staff();
+
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status = 'draft' then
+    raise exception 'PO-% is still a draft; an admin marks it sent before it''s received', v_po.number
+      using errcode = '22023';
+  end if;
+  if v_po.status <> 'sent' then
+    raise exception 'PO-% is %; nothing more can be received on it', v_po.number, v_po.status
+      using errcode = '22023';
+  end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+  if char_length(btrim(coalesce(p_note, ''))) > 500 then
+    raise exception 'Keep the note to 500 characters' using errcode = '22023';
+  end if;
+  -- Lock the order's products in one order, so two deliveries at once (on
+  -- different orders for the same products) can't deadlock on their costs (0126).
+  perform 1 from products
+   where id in (select product_id from po_lines where purchase_order_id = v_po.id)
+   order by id
+   for update;
+
+  insert into po_receipts (purchase_order_id, note)
+  values (v_po.id, nullif(btrim(coalesce(p_note, '')), ''))
+  returning id into v_receipt;
+
+  for v_el in select value from jsonb_array_elements(p_lines) loop
+    if jsonb_typeof(v_el) <> 'object' or jsonb_typeof(v_el -> 'po_line_id') is distinct from 'string'
+       or not is_uuid(v_el ->> 'po_line_id') then
+      raise exception 'Each received line needs its order line' using errcode = '22023';
+    end if;
+    select * into v_line from po_lines
+     where id = (v_el ->> 'po_line_id')::uuid and purchase_order_id = v_po.id
+     for update;
+    if not found then
+      raise exception 'That line isn''t on PO-%', v_po.number using errcode = '22023';
+    end if;
+    if v_line.id = any(v_seen) then
+      raise exception 'A line was sent twice; send each line once' using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_line.id;
+    select * into v_product from products where id = v_line.product_id;
+    v_name := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+    -- How many: one per barcode for a racquet, the typed quantity otherwise.
+    if v_product.is_serialized then
+      if jsonb_typeof(v_el -> 'barcodes') is distinct from 'array' then
+        raise exception '% is tracked by unit; scan each frame (or leave its barcode blank)', v_name
+          using errcode = '22023';
+      end if;
+      if exists (select 1 from jsonb_array_elements(v_el -> 'barcodes') e where jsonb_typeof(e) not in ('string', 'null')) then
+        raise exception 'Each barcode for % must be text', v_name using errcode = '22023';
+      end if;
+      select coalesce(array_agg(nullif(btrim(coalesce(value #>> '{}', '')), '') order by ordinality), '{}')
+        into v_codes
+        from jsonb_array_elements(v_el -> 'barcodes') with ordinality;
+      v_qty := cardinality(v_codes);
+      if (select count(*) from unnest(v_codes) c where c is not null)
+         <> (select count(distinct c) from unnest(v_codes) c where c is not null) then
+        raise exception 'The same barcode was scanned twice for %', v_name using errcode = '22023';
+      end if;
+      select c into v_code from unnest(v_codes) c where c = any(v_all_codes) limit 1;
+      if v_code is not null then
+        raise exception 'Barcode % was scanned for two different lines', v_code using errcode = '22023';
+      end if;
+      v_all_codes := v_all_codes || array_remove(v_codes, null);
+    else
+      if v_el ? 'barcodes' then
+        raise exception '% is counted, not tracked by unit; enter a quantity', v_name using errcode = '22023';
+      end if;
+      if jsonb_typeof(v_el -> 'qty') is distinct from 'number' then
+        raise exception 'Enter how many % arrived', v_name using errcode = '22023';
+      end if;
+      v_qty := (v_el ->> 'qty')::numeric;
+      perform require_half_units(v_qty, 'Quantity');
+      if v_qty < 0 then
+        raise exception 'The quantity of % can''t be negative', v_name using errcode = '22023';
+      end if;
+    end if;
+    continue when v_qty = 0;
+
+    v_open := v_line.qty_ordered - v_line.qty_received;
+    if v_qty > v_open then
+      raise exception 'Only % of % % still open on PO-%; an admin can add more to the order first',
+        trim_scale(v_open), v_name, case when v_open = 1 then 'is' else 'are' end, v_po.number
+        using errcode = '22023';
+    end if;
+
+    -- The order's cost, unless an admin enters another.
+    if jsonb_typeof(v_el -> 'unit_cost') = 'number' then
+      v_cost := (v_el ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'The unit cost of % can''t be negative', v_name using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'The unit cost of % is too large', v_name using errcode = '22023';
+      end if;
+      if v_cost is distinct from v_line.unit_cost and auth.uid() is not null and not is_admin() then
+        raise exception 'Only an admin can change a cost while receiving' using errcode = '42501';
+      end if;
+    elsif v_el ? 'unit_cost' and jsonb_typeof(v_el -> 'unit_cost') <> 'null' then
+      raise exception 'The unit cost of % must be a number', v_name using errcode = '22023';
+    else
+      v_cost := v_line.unit_cost;
+    end if;
+
+    if v_product.is_serialized then
+      v_txn := null;
+      foreach v_code in array v_codes loop
+        insert into product_units (product_id, barcode, po_line_id) values (v_product.id, v_code, v_line.id);
+      end loop;
+    else
+      insert into inventory_txns (txn_type, product_id, qty, unit_cost, note)
+      values ('receive', v_product.id, v_qty, v_cost, 'PO-' || v_po.number)
+      returning id into v_txn;
+    end if;
+
+    insert into po_receipt_lines (po_receipt_id, po_line_id, qty, unit_cost, inventory_txn_id)
+    values (v_receipt, v_line.id, v_qty, v_cost, v_txn);
+    update po_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    if v_cost is not null then
+      update products set cost = v_cost where id = v_product.id and cost is distinct from v_cost;
+    end if;
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  -- Everything in: the order is done.
+  if not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_receipt;
+end;
+$$;
+revoke all on function receive_purchase_order(uuid, jsonb, text) from public, anon;
+grant execute on function receive_purchase_order(uuid, jsonb, text) to authenticated;
+
+-- 4. product_has_stock_history --------------------------------------------------------
+create or replace function product_has_stock_history(p_product_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (select 1 from inventory_txns where product_id = p_product_id)
+      or exists (select 1 from product_units  where product_id = p_product_id)
+      or exists (select 1 from sale_lines     where product_id = p_product_id)
+      or exists (select 1 from po_lines       where product_id = p_product_id);
+$$;
+revoke all on function product_has_stock_history(uuid) from public, anon, authenticated;
+
+-- >>> supabase/migrations/0127_staff_receive_at_cost.sql
+-- =============================================================================
+-- 0127_staff_receive_at_cost.sql — any staff member can enter the cost that
+-- arrived (AceStock, Phase 4C review)
+--
+-- The user chose (2026-11-28) that employees change costs as well as prices:
+-- staff already edit a product's cost on the product, so receiving against an
+-- order no longer limits a different unit cost to admins.
+--
+-- receive_purchase_order is as in 0126 without that check. Re-runnable.
+-- =============================================================================
+
+create or replace function receive_purchase_order(p_po_id uuid, p_lines jsonb, p_note text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_receipt   uuid;
+  v_el        jsonb;
+  v_line      po_lines%rowtype;
+  v_product   products%rowtype;
+  v_name      text;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_open      numeric;
+  v_code      text;
+  v_codes     text[];
+  v_txn       uuid;
+  v_seen      uuid[] := '{}';
+  v_all_codes text[] := '{}';
+  v_count     integer := 0;
+begin
+  perform require_staff();
+
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status = 'draft' then
+    raise exception 'PO-% is still a draft; an admin marks it sent before it''s received', v_po.number
+      using errcode = '22023';
+  end if;
+  if v_po.status <> 'sent' then
+    raise exception 'PO-% is %; nothing more can be received on it', v_po.number, v_po.status
+      using errcode = '22023';
+  end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+  if char_length(btrim(coalesce(p_note, ''))) > 500 then
+    raise exception 'Keep the note to 500 characters' using errcode = '22023';
+  end if;
+  -- Lock the order's products in one order, so two deliveries at once (on
+  -- different orders for the same products) can't deadlock on their costs (0126).
+  perform 1 from products
+   where id in (select product_id from po_lines where purchase_order_id = v_po.id)
+   order by id
+   for update;
+
+  insert into po_receipts (purchase_order_id, note)
+  values (v_po.id, nullif(btrim(coalesce(p_note, '')), ''))
+  returning id into v_receipt;
+
+  for v_el in select value from jsonb_array_elements(p_lines) loop
+    if jsonb_typeof(v_el) <> 'object' or jsonb_typeof(v_el -> 'po_line_id') is distinct from 'string'
+       or not is_uuid(v_el ->> 'po_line_id') then
+      raise exception 'Each received line needs its order line' using errcode = '22023';
+    end if;
+    select * into v_line from po_lines
+     where id = (v_el ->> 'po_line_id')::uuid and purchase_order_id = v_po.id
+     for update;
+    if not found then
+      raise exception 'That line isn''t on PO-%', v_po.number using errcode = '22023';
+    end if;
+    if v_line.id = any(v_seen) then
+      raise exception 'A line was sent twice; send each line once' using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_line.id;
+    select * into v_product from products where id = v_line.product_id;
+    v_name := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+    -- How many: one per barcode for a racquet, the typed quantity otherwise.
+    if v_product.is_serialized then
+      if jsonb_typeof(v_el -> 'barcodes') is distinct from 'array' then
+        raise exception '% is tracked by unit; scan each frame (or leave its barcode blank)', v_name
+          using errcode = '22023';
+      end if;
+      if exists (select 1 from jsonb_array_elements(v_el -> 'barcodes') e where jsonb_typeof(e) not in ('string', 'null')) then
+        raise exception 'Each barcode for % must be text', v_name using errcode = '22023';
+      end if;
+      select coalesce(array_agg(nullif(btrim(coalesce(value #>> '{}', '')), '') order by ordinality), '{}')
+        into v_codes
+        from jsonb_array_elements(v_el -> 'barcodes') with ordinality;
+      v_qty := cardinality(v_codes);
+      if (select count(*) from unnest(v_codes) c where c is not null)
+         <> (select count(distinct c) from unnest(v_codes) c where c is not null) then
+        raise exception 'The same barcode was scanned twice for %', v_name using errcode = '22023';
+      end if;
+      select c into v_code from unnest(v_codes) c where c = any(v_all_codes) limit 1;
+      if v_code is not null then
+        raise exception 'Barcode % was scanned for two different lines', v_code using errcode = '22023';
+      end if;
+      v_all_codes := v_all_codes || array_remove(v_codes, null);
+    else
+      if v_el ? 'barcodes' then
+        raise exception '% is counted, not tracked by unit; enter a quantity', v_name using errcode = '22023';
+      end if;
+      if jsonb_typeof(v_el -> 'qty') is distinct from 'number' then
+        raise exception 'Enter how many % arrived', v_name using errcode = '22023';
+      end if;
+      v_qty := (v_el ->> 'qty')::numeric;
+      perform require_half_units(v_qty, 'Quantity');
+      if v_qty < 0 then
+        raise exception 'The quantity of % can''t be negative', v_name using errcode = '22023';
+      end if;
+    end if;
+    continue when v_qty = 0;
+
+    v_open := v_line.qty_ordered - v_line.qty_received;
+    if v_qty > v_open then
+      raise exception 'Only % of % % still open on PO-%; an admin can add more to the order first',
+        trim_scale(v_open), v_name, case when v_open = 1 then 'is' else 'are' end, v_po.number
+        using errcode = '22023';
+    end if;
+
+    -- The order's cost, unless another is entered (any staff member, 0127).
+    if jsonb_typeof(v_el -> 'unit_cost') = 'number' then
+      v_cost := (v_el ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'The unit cost of % can''t be negative', v_name using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'The unit cost of % is too large', v_name using errcode = '22023';
+      end if;
+    elsif v_el ? 'unit_cost' and jsonb_typeof(v_el -> 'unit_cost') <> 'null' then
+      raise exception 'The unit cost of % must be a number', v_name using errcode = '22023';
+    else
+      v_cost := v_line.unit_cost;
+    end if;
+
+    if v_product.is_serialized then
+      v_txn := null;
+      foreach v_code in array v_codes loop
+        insert into product_units (product_id, barcode, po_line_id) values (v_product.id, v_code, v_line.id);
+      end loop;
+    else
+      insert into inventory_txns (txn_type, product_id, qty, unit_cost, note)
+      values ('receive', v_product.id, v_qty, v_cost, 'PO-' || v_po.number)
+      returning id into v_txn;
+    end if;
+
+    insert into po_receipt_lines (po_receipt_id, po_line_id, qty, unit_cost, inventory_txn_id)
+    values (v_receipt, v_line.id, v_qty, v_cost, v_txn);
+    update po_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    if v_cost is not null then
+      update products set cost = v_cost where id = v_product.id and cost is distinct from v_cost;
+    end if;
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  -- Everything in: the order is done.
+  if not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_receipt;
+end;
+$$;
+revoke all on function receive_purchase_order(uuid, jsonb, text) from public, anon;
+grant execute on function receive_purchase_order(uuid, jsonb, text) to authenticated;
+
+-- >>> supabase/migrations/0128_end_of_day_review_fixes.sql
+-- =============================================================================
+-- 0128_end_of_day_review_fixes.sql — Phase 4B fixes from the 4C code review
+-- (AceStock, Phase 4B)
+--
+-- Before:
+--   • Stringing report: a return after a string change's give-back was split in
+--     the charge's original proportion. A $48 job ($30 strings, $18 labour), $10
+--     given back for a cheaper string, then returned for $38, came out strings
+--     −$3.75 / labour +$3.75 instead of $0 / $0.
+--   • End of Day listed up to 31 earlier days with sales as "not closed", even
+--     days from before the shop started closing days.
+--   • fill_sale_line_strings_split, 0117's one-time backfill, was left in place
+--     (0103 dropped its own).
+-- Now:
+--   1. report_stringing_summary (as in 0117): a return splits by what's left on
+--      the line after string-change give-backs.
+--   2. unclosed_days (as in 0115): starts at the shop's first drawer session or
+--      day close (today only if there's neither).
+--   3. fill_sale_line_strings_split is dropped; it has run everywhere.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Stringing report ---------------------------------------------------------------
+create or replace function report_stringing_summary(p_from timestamptz, p_to timestamptz)
+returns table (
+  jobs_entered    integer,
+  rush_entered    integer,
+  jobs_completed  integer,
+  jobs_delivered  integer,
+  jobs_cancelled  integer,
+  jobs_waiting    integer,
+  revenue         numeric,
+  strings_revenue numeric,
+  labor_revenue   numeric,
+  refunds         numeric,
+  net_revenue     numeric
+)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  with charge_lines as (
+    -- Each stringing line sold in any period, with the strings part saved on
+    -- the line when it was rung (0117), and what string changes have given
+    -- back on it (all strings, 0128).
+    select sl.id, s.sold_at, sl.qty * sl.unit_price as amount, coalesce(sl.strings_amount, 0) as strings_part,
+           coalesce((select sum(b.qty * b.unit_price) from refund_lines b
+                      where b.sale_line_id = sl.id and b.kind = 'string_change'), 0) as changed_back
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where sl.string_job_id is not null
+  ),
+  charges as (
+    select amount, strings_part from charge_lines
+     where sold_at >= p_from and sold_at < p_to
+  ),
+  given_back as (
+    -- A string change's give-back is all strings; other refunds split in the
+    -- proportion of what's left on the line after those give-backs (0128: a
+    -- $48 job of $30 strings + $18 labour, $10 given back, then returned for
+    -- $38, is $20 strings + $18 labour back).
+    select rl.qty * rl.unit_price as amount,
+           case when rl.kind = 'string_change' then rl.qty * rl.unit_price
+                when c.amount - c.changed_back <= 0 then 0
+                else round(rl.qty * rl.unit_price * greatest(c.strings_part - c.changed_back, 0)
+                           / (c.amount - c.changed_back), 2) end as strings_part
+      from refund_lines rl
+      join refunds r on r.id = rl.refund_id
+      join charge_lines c on c.id = rl.sale_line_id
+     where r.refunded_at >= p_from and r.refunded_at < p_to
+  ),
+  totals as (
+    select coalesce((select sum(amount) from charges), 0)                                        as rev,
+           coalesce((select sum(strings_part) from charges), 0)
+             - coalesce((select sum(strings_part) from given_back), 0)                           as strings_rev,
+           coalesce((select sum(amount) from given_back), 0)                                     as back
+  )
+  select
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to)::int,
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to and j.is_rush)::int,
+    (select count(*) from string_jobs j where j.completed_at >= p_from and j.completed_at < p_to)::int,
+    (select count(*) from string_jobs j where j.delivered_at >= p_from and j.delivered_at < p_to)::int,
+    (select count(*) from string_jobs j where j.cancelled_at >= p_from and j.cancelled_at < p_to)::int,
+    (select count(*) from string_jobs j where j.status = 'entered')::int,
+    t.rev,
+    t.strings_rev,
+    t.rev - t.back - t.strings_rev,
+    t.back,
+    t.rev - t.back
+  from totals t;
+end;
+$$;
+revoke all on function report_stringing_summary(timestamptz, timestamptz) from public, anon;
+grant execute on function report_stringing_summary(timestamptz, timestamptz) to authenticated;
+
+-- 2. Days still open ------------------------------------------------------------------
+create or replace function unclosed_days(p_days integer default 31)
+returns setof date
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_zone  text;
+  v_today date;
+  v_from  date;
+  v_first date;
+begin
+  perform require_staff();
+  select time_zone into v_zone from settings where id;
+  if v_zone is null then
+    return;
+  end if;
+  v_today := shop_day(now());
+  v_from := v_today - greatest(least(coalesce(p_days, 31), 366), 1) + 1;
+  -- Days before the shop started using End of Day (its first drawer or close)
+  -- were never going to be closed, so they aren't listed (0128).
+  v_first := least((select min(business_day) from drawer_sessions), (select min(business_day) from day_closes));
+  v_from := greatest(v_from, coalesce(v_first, v_today));
+  return query
+  select d from (
+    select v_today as d
+    union select (sold_at at time zone v_zone)::date from sales
+     where sold_at >= v_from::timestamp at time zone v_zone
+    union select (refunded_at at time zone v_zone)::date from refunds
+     where refunded_at >= v_from::timestamp at time zone v_zone
+    union select business_day from drawer_sessions where business_day >= v_from
+  ) days
+   where d between v_from and v_today
+     and not exists (select 1 from day_closes c where c.business_day = days.d and c.reopened_at is null)
+   order by d;
+end;
+$$;
+revoke all on function unclosed_days(integer) from public, anon;
+grant execute on function unclosed_days(integer) to authenticated;
+
+-- 3. The one-time backfill ------------------------------------------------------------
+drop function if exists fill_sale_line_strings_split();
+
+-- >>> supabase/migrations/0129_purchasing_review_2_fixes.sql
+-- =============================================================================
+-- 0129_purchasing_review_2_fixes.sql — fixes from the second 4C review
+-- (AceStock, Phase 4C review)
+--
+-- Before:
+--   • receive_purchase_order locked the order's products FOR UPDATE (0126).
+--     Every sale line, stock entry and order line referring to a product takes a
+--     key-share lock on it, which FOR UPDATE blocks: a sale ringing products B
+--     then A while a delivery locked A then B could deadlock.
+--   • A barcode already on a unit gave a raw duplicate-key error when receiving.
+--   • The 5-an-hour cap on emailing an order counted resends wrongly (missed,
+--     or counted for life).
+--   • Any line on a cancelled order, or one closed with nothing received, kept a
+--     product from switching between counted and unit tracking.
+--   • The stringing report took off string-change give-backs made after a
+--     refund, so an earlier period's figure could change later.
+-- Now:
+--   1. receive_purchase_order (as in 0127): locks FOR NO KEY UPDATE; names a
+--      barcode already in use; marks its cost changes as receiving (for 0130).
+--   2. notifications.send_times: each time a message is queued (first send and
+--      every resend). purchase_order_emails_last_hour(order) counts them;
+--      queue_purchase_order_email (as in 0123) and resend_notification (as in
+--      0125, which also locks the order) use it.
+--   3. product_has_stock_history (as in 0126): only open orders or received
+--      lines count.
+--   4. report_stringing_summary (as in 0128): only give-backs before the refund.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Receiving --------------------------------------------------------------------------
+create or replace function receive_purchase_order(p_po_id uuid, p_lines jsonb, p_note text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_receipt   uuid;
+  v_el        jsonb;
+  v_line      po_lines%rowtype;
+  v_product   products%rowtype;
+  v_name      text;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_open      numeric;
+  v_code      text;
+  v_codes     text[];
+  v_txn       uuid;
+  v_seen      uuid[] := '{}';
+  v_all_codes text[] := '{}';
+  v_count     integer := 0;
+begin
+  perform require_staff();
+
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status = 'draft' then
+    raise exception 'PO-% is still a draft; an admin marks it sent before it''s received', v_po.number
+      using errcode = '22023';
+  end if;
+  if v_po.status <> 'sent' then
+    raise exception 'PO-% is %; nothing more can be received on it', v_po.number, v_po.status
+      using errcode = '22023';
+  end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+  if char_length(btrim(coalesce(p_note, ''))) > 500 then
+    raise exception 'Keep the note to 500 characters' using errcode = '22023';
+  end if;
+  -- Lock the order's products in one order, so two deliveries at once (on
+  -- different orders for the same products) can't deadlock on their costs
+  -- (0126). "No key update" (0129): a sale's lines only take a key-share lock
+  -- on their products, which this doesn't block, so a sale ringing the same
+  -- products in another order can't deadlock with a delivery.
+  perform 1 from products
+   where id in (select product_id from po_lines where purchase_order_id = v_po.id)
+   order by id
+   for no key update;
+  -- The price and cost history (0130) records these cost changes as receiving.
+  perform set_config('acestock.cost_source', 'receiving', true);
+
+  insert into po_receipts (purchase_order_id, note)
+  values (v_po.id, nullif(btrim(coalesce(p_note, '')), ''))
+  returning id into v_receipt;
+
+  for v_el in select value from jsonb_array_elements(p_lines) loop
+    if jsonb_typeof(v_el) <> 'object' or jsonb_typeof(v_el -> 'po_line_id') is distinct from 'string'
+       or not is_uuid(v_el ->> 'po_line_id') then
+      raise exception 'Each received line needs its order line' using errcode = '22023';
+    end if;
+    select * into v_line from po_lines
+     where id = (v_el ->> 'po_line_id')::uuid and purchase_order_id = v_po.id
+     for update;
+    if not found then
+      raise exception 'That line isn''t on PO-%', v_po.number using errcode = '22023';
+    end if;
+    if v_line.id = any(v_seen) then
+      raise exception 'A line was sent twice; send each line once' using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_line.id;
+    select * into v_product from products where id = v_line.product_id;
+    v_name := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+    -- How many: one per barcode for a racquet, the typed quantity otherwise.
+    if v_product.is_serialized then
+      if jsonb_typeof(v_el -> 'barcodes') is distinct from 'array' then
+        raise exception '% is tracked by unit; scan each frame (or leave its barcode blank)', v_name
+          using errcode = '22023';
+      end if;
+      if exists (select 1 from jsonb_array_elements(v_el -> 'barcodes') e where jsonb_typeof(e) not in ('string', 'null')) then
+        raise exception 'Each barcode for % must be text', v_name using errcode = '22023';
+      end if;
+      select coalesce(array_agg(nullif(btrim(coalesce(value #>> '{}', '')), '') order by ordinality), '{}')
+        into v_codes
+        from jsonb_array_elements(v_el -> 'barcodes') with ordinality;
+      v_qty := cardinality(v_codes);
+      if (select count(*) from unnest(v_codes) c where c is not null)
+         <> (select count(distinct c) from unnest(v_codes) c where c is not null) then
+        raise exception 'The same barcode was scanned twice for %', v_name using errcode = '22023';
+      end if;
+      select c into v_code from unnest(v_codes) c where c = any(v_all_codes) limit 1;
+      if v_code is not null then
+        raise exception 'Barcode % was scanned for two different lines', v_code using errcode = '22023';
+      end if;
+      v_all_codes := v_all_codes || array_remove(v_codes, null);
+    else
+      if v_el ? 'barcodes' then
+        raise exception '% is counted, not tracked by unit; enter a quantity', v_name using errcode = '22023';
+      end if;
+      if jsonb_typeof(v_el -> 'qty') is distinct from 'number' then
+        raise exception 'Enter how many % arrived', v_name using errcode = '22023';
+      end if;
+      v_qty := (v_el ->> 'qty')::numeric;
+      perform require_half_units(v_qty, 'Quantity');
+      if v_qty < 0 then
+        raise exception 'The quantity of % can''t be negative', v_name using errcode = '22023';
+      end if;
+    end if;
+    continue when v_qty = 0;
+
+    v_open := v_line.qty_ordered - v_line.qty_received;
+    if v_qty > v_open then
+      raise exception 'Only % of % % still open on PO-%; an admin can add more to the order first',
+        trim_scale(v_open), v_name, case when v_open = 1 then 'is' else 'are' end, v_po.number
+        using errcode = '22023';
+    end if;
+
+    -- The order's cost, unless another is entered (any staff member, 0127).
+    if jsonb_typeof(v_el -> 'unit_cost') = 'number' then
+      v_cost := (v_el ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'The unit cost of % can''t be negative', v_name using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'The unit cost of % is too large', v_name using errcode = '22023';
+      end if;
+    elsif v_el ? 'unit_cost' and jsonb_typeof(v_el -> 'unit_cost') <> 'null' then
+      raise exception 'The unit cost of % must be a number', v_name using errcode = '22023';
+    else
+      v_cost := v_line.unit_cost;
+    end if;
+
+    if v_product.is_serialized then
+      v_txn := null;
+      foreach v_code in array v_codes loop
+        -- A barcode already on a unit is named, not a raw duplicate error (0129).
+        if v_code is not null and exists (select 1 from product_units where barcode = v_code) then
+          raise exception 'Barcode % is already in use', v_code using errcode = '22023';
+        end if;
+        insert into product_units (product_id, barcode, po_line_id) values (v_product.id, v_code, v_line.id);
+      end loop;
+    else
+      insert into inventory_txns (txn_type, product_id, qty, unit_cost, note)
+      values ('receive', v_product.id, v_qty, v_cost, 'PO-' || v_po.number)
+      returning id into v_txn;
+    end if;
+
+    insert into po_receipt_lines (po_receipt_id, po_line_id, qty, unit_cost, inventory_txn_id)
+    values (v_receipt, v_line.id, v_qty, v_cost, v_txn);
+    update po_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    if v_cost is not null then
+      update products set cost = v_cost where id = v_product.id and cost is distinct from v_cost;
+    end if;
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  -- Everything in: the order is done.
+  if not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_receipt;
+end;
+$$;
+revoke all on function receive_purchase_order(uuid, jsonb, text) from public, anon;
+grant execute on function receive_purchase_order(uuid, jsonb, text) to authenticated;
+
+-- 2. Counting an order's emails ---------------------------------------------------------
+alter table notifications add column if not exists send_times timestamptz[];
+update notifications set send_times = array[created_at] where send_times is null;
+alter table notifications alter column send_times set default array[now()];
+alter table notifications alter column send_times set not null;
+comment on column notifications.send_times is 'Each time the message was queued: first send and every Send again (0129)';
+
+create or replace function purchase_order_emails_last_hour(p_po_id uuid)
+returns integer
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select count(*)::integer
+    from notifications n
+    cross join lateral unnest(n.send_times) as t(sent_at)
+   where n.purchase_order_id = p_po_id and t.sent_at > now() - interval '1 hour';
+$$;
+revoke all on function purchase_order_emails_last_hour(uuid) from public, anon, authenticated;
+
+create or replace function queue_purchase_order_email(p_po_id uuid, p_to text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_to       text := btrim(coalesce(p_to, ''));
+  v_po       purchase_orders%rowtype;
+  v_shop     text;
+  v_recent   integer;
+  v_content  jsonb;
+  v_id       uuid;
+begin
+  perform require_purchasing_admin();
+  if not is_valid_email(v_to) then
+    raise exception 'Enter a valid email address for the vendor' using errcode = '22023';
+  end if;
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status not in ('draft', 'sent') then
+    raise exception 'PO-% is %; it can''t be emailed', v_po.number, v_po.status using errcode = '22023';
+  end if;
+  -- Every email to the order in the last hour, first sends and resends (0129).
+  v_recent := purchase_order_emails_last_hour(p_po_id);
+  if v_recent >= 5 then
+    raise exception 'PO-% was already emailed 5 times in the last hour; try again later', v_po.number
+      using errcode = '22023';
+  end if;
+
+  -- Emailing a draft sends it: mark it first, so the email shows the sent date.
+  if v_po.status = 'draft' then
+    update purchase_orders set status = 'sent', sent_at = now(), sent_by = auth.uid() where id = v_po.id;
+  end if;
+
+  select nullif(btrim(shop_name), '') into v_shop from settings where id;
+  v_content := purchase_order_email_content(p_po_id);
+  insert into notifications (kind, channel, purchase_order_id, to_address, subject, body, html)
+  values ('purchase_order', 'email', p_po_id, v_to,
+          format('Purchase order PO-%s%s', v_po.number, coalesce(' from ' || v_shop, '')),
+          v_content ->> 'text', v_content ->> 'html')
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+revoke all on function queue_purchase_order_email(uuid, text) from public, anon;
+grant execute on function queue_purchase_order_email(uuid, text) to authenticated;
+
+create or replace function resend_notification(p_id uuid)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_row      notifications%rowtype;
+  v_customer customers%rowtype;
+  v_status   text;
+  v_to       text;
+  v_finished boolean;
+  v_po       purchase_orders%rowtype;
+  v_content  jsonb;
+begin
+  perform require_staff();
+  select * into v_row from notifications where id = p_id for update;
+  if not found then
+    raise exception 'Unknown message %', p_id;
+  end if;
+  if v_row.status = 'sent' then
+    raise exception 'This message was already sent';
+  end if;
+  if v_row.status = 'sending' and v_row.sending_at >= now() - interval '10 minutes' then
+    raise exception 'This message is being sent now; try again in a few minutes';
+  end if;
+  v_finished := v_row.status in ('failed', 'skipped');
+  v_to := v_row.to_address;
+
+  if v_row.kind = 'job_ready' then
+    select status into v_status from string_jobs where id = v_row.string_job_id;
+    if v_status is null then
+      raise exception 'The job was deleted, so there''s nothing to tell the customer';
+    end if;
+    if v_status <> 'complete' then
+      raise exception 'The job is %, so the ready message can''t be sent', v_status;
+    end if;
+    select * into v_customer from customers where id = v_row.customer_id;
+    if not found or not v_customer.is_active then
+      raise exception 'This customer is inactive, so they aren''t sent messages';
+    end if;
+    if v_row.channel = 'email' then
+      if not v_customer.email_opt_in or not is_valid_email(v_customer.email) then
+        raise exception '% has opted out of emails', v_customer.first_name;
+      end if;
+      v_to := btrim(v_customer.email);
+    else
+      if not v_customer.sms_opt_in or phone_e164(v_customer.phone_number) is null then
+        raise exception '% has opted out of texts', v_customer.first_name;
+      end if;
+      v_to := phone_e164(v_customer.phone_number);
+    end if;
+  end if;
+
+  -- A purchase order email (0125): admins only, while the order is a draft or
+  -- sent, within the order's 5 an hour, and rebuilt from the order as it is now.
+  if v_row.kind = 'purchase_order' then
+    perform require_purchasing_admin();
+    -- Locked, so two resends at once count each other (0129).
+    select * into v_po from purchase_orders where id = v_row.purchase_order_id for update;
+    if not found then
+      raise exception 'The purchase order was deleted, so there''s nothing to send';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      raise exception 'PO-% is %; it can''t be emailed', v_po.number, v_po.status using errcode = '22023';
+    end if;
+    -- Every email to the order in the last hour, first sends and resends (0129).
+    if purchase_order_emails_last_hour(v_po.id) >= 5 then
+      raise exception 'PO-% was already emailed 5 times in the last hour; try again later', v_po.number
+        using errcode = '22023';
+    end if;
+    v_content := purchase_order_email_content(v_po.id);
+    update notifications set body = v_content ->> 'text', html = v_content ->> 'html' where id = p_id;
+  end if;
+
+  -- A finished message is a new send (new key); a waiting or stuck one is the
+  -- same send, so if it did go out, the email service drops the repeat.
+  update notifications
+     set status = 'queued', to_address = v_to, error = null, provider_id = null,
+         sending_at = null, finished_at = null, attempts = 0,
+         resend_count = resend_count + case when v_finished then 1 else 0 end,
+         send_times = send_times || now()
+   where id = p_id;
+  return p_id;
+end;
+$$;
+revoke all on function resend_notification(uuid) from public, anon;
+grant execute on function resend_notification(uuid) to authenticated;
+
+-- 3. Tracking switch ----------------------------------------------------------------------
+create or replace function product_has_stock_history(p_product_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (select 1 from inventory_txns where product_id = p_product_id)
+      or exists (select 1 from product_units  where product_id = p_product_id)
+      or exists (select 1 from sale_lines     where product_id = p_product_id)
+      -- On an open order, or something received on any order (0129): a line on a
+      -- cancelled order, or closed with nothing received, doesn't count.
+      or exists (select 1 from po_lines l join purchase_orders o on o.id = l.purchase_order_id
+                  where l.product_id = p_product_id
+                    and (o.status in ('draft', 'sent') or l.qty_received > 0));
+$$;
+revoke all on function product_has_stock_history(uuid) from public, anon, authenticated;
+
+-- 4. Stringing report ----------------------------------------------------------------------
+create or replace function report_stringing_summary(p_from timestamptz, p_to timestamptz)
+returns table (
+  jobs_entered    integer,
+  rush_entered    integer,
+  jobs_completed  integer,
+  jobs_delivered  integer,
+  jobs_cancelled  integer,
+  jobs_waiting    integer,
+  revenue         numeric,
+  strings_revenue numeric,
+  labor_revenue   numeric,
+  refunds         numeric,
+  net_revenue     numeric
+)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  with charge_lines as (
+    -- Each stringing line sold in any period, with the strings part saved on
+    -- the line when it was rung (0117).
+    select sl.id, s.sold_at, sl.qty * sl.unit_price as amount, coalesce(sl.strings_amount, 0) as strings_part
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where sl.string_job_id is not null
+  ),
+  charges as (
+    select amount, strings_part from charge_lines
+     where sold_at >= p_from and sold_at < p_to
+  ),
+  given_back as (
+    -- A string change's give-back is all strings; other refunds split in the
+    -- proportion of what's left on the line after those give-backs (0128: a
+    -- $48 job of $30 strings + $18 labour, $10 given back, then returned for
+    -- $38, is $20 strings + $18 labour back).
+    select rl.qty * rl.unit_price as amount,
+           case when rl.kind = 'string_change' then rl.qty * rl.unit_price
+                when c.amount - cb.changed_back <= 0 then 0
+                else round(rl.qty * rl.unit_price * greatest(c.strings_part - cb.changed_back, 0)
+                           / (c.amount - cb.changed_back), 2) end as strings_part
+      from refund_lines rl
+      join refunds r on r.id = rl.refund_id
+      join charge_lines c on c.id = rl.sale_line_id
+      -- What string changes had given back on the line by this refund
+      -- (0129: later give-backs don't change an earlier period's figure).
+      cross join lateral (
+        select coalesce(sum(b.qty * b.unit_price), 0) as changed_back
+          from refund_lines b
+          join refunds rb on rb.id = b.refund_id
+         where b.sale_line_id = rl.sale_line_id and b.kind = 'string_change' and rb.refunded_at <= r.refunded_at
+      ) cb
+     where r.refunded_at >= p_from and r.refunded_at < p_to
+  ),
+  totals as (
+    select coalesce((select sum(amount) from charges), 0)                                        as rev,
+           coalesce((select sum(strings_part) from charges), 0)
+             - coalesce((select sum(strings_part) from given_back), 0)                           as strings_rev,
+           coalesce((select sum(amount) from given_back), 0)                                     as back
+  )
+  select
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to)::int,
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to and j.is_rush)::int,
+    (select count(*) from string_jobs j where j.completed_at >= p_from and j.completed_at < p_to)::int,
+    (select count(*) from string_jobs j where j.delivered_at >= p_from and j.delivered_at < p_to)::int,
+    (select count(*) from string_jobs j where j.cancelled_at >= p_from and j.cancelled_at < p_to)::int,
+    (select count(*) from string_jobs j where j.status = 'entered')::int,
+    t.rev,
+    t.strings_rev,
+    t.rev - t.back - t.strings_rev,
+    t.back,
+    t.rev - t.back
+  from totals t;
+end;
+$$;
+revoke all on function report_stringing_summary(timestamptz, timestamptz) from public, anon;
+grant execute on function report_stringing_summary(timestamptz, timestamptz) to authenticated;
+
+-- >>> supabase/migrations/0130_product_price_history.sql
+-- =============================================================================
+-- 0130_product_price_history.sql — who changed a product's price or cost, and
+-- when (AceStock, Phase 4C review)
+--
+-- Any staff member can now change a product's selling price and cost, on the
+-- product or right in the products list (4C review), and receiving changes the
+-- cost too. The user asked for a record of those changes.
+--
+--   1. product_price_changes: one row per change of a product's sell_price or
+--      cost: the old and new amounts, who, when, and how (an edit, or a delivery
+--      received against a purchase order).
+--   2. A trigger on products writes it, so every way of changing a price or
+--      cost is recorded (product form, quick edit, receiving). Receiving marks
+--      its changes with the acestock.cost_source setting (0129).
+--
+-- Everyone signed in reads the history; nobody writes it directly. Re-runnable.
+-- =============================================================================
+
+-- 1. The history ------------------------------------------------------------------------
+create table if not exists product_price_changes (
+  id          uuid primary key default gen_random_uuid(),
+  product_id  uuid not null references products (id) on delete cascade,
+  field       text not null check (field in ('sell_price', 'cost')),
+  old_value   numeric(12, 2),
+  new_value   numeric(12, 2),
+  source      text not null default 'edit' check (source in ('edit', 'receiving')),
+  changed_by  uuid default auth.uid() references profiles (id),
+  changed_at  timestamptz not null default now()
+);
+comment on table product_price_changes is 'Each change of a product''s selling price or cost: old, new, who, when, how (0130)';
+create index if not exists idx_product_price_changes_product on product_price_changes (product_id, changed_at desc);
+create index if not exists idx_product_price_changes_when on product_price_changes (changed_at desc);
+
+alter table product_price_changes enable row level security;
+drop policy if exists product_price_changes_staff_select on product_price_changes;
+create policy product_price_changes_staff_select on product_price_changes for select to authenticated using (is_staff());
+revoke all on product_price_changes from anon, authenticated;
+grant select on product_price_changes to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on product_price_changes;
+create trigger trg_enforce_staff_writer before insert or update or delete on product_price_changes
+  for each statement execute function enforce_staff_writer();
+
+-- 2. Recording each change ------------------------------------------------------------------
+-- Owner's rights, so the row is written whoever changed the product; it runs
+-- only as a trigger (nobody signed in can call it).
+create or replace function log_product_price_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_source text := case when current_setting('acestock.cost_source', true) = 'receiving' then 'receiving' else 'edit' end;
+begin
+  if new.sell_price is distinct from old.sell_price then
+    insert into product_price_changes (product_id, field, old_value, new_value, source)
+    values (new.id, 'sell_price', old.sell_price, new.sell_price, v_source);
+  end if;
+  if new.cost is distinct from old.cost then
+    insert into product_price_changes (product_id, field, old_value, new_value, source)
+    values (new.id, 'cost', old.cost, new.cost, v_source);
+  end if;
+  return null;
+end;
+$$;
+revoke all on function log_product_price_change() from public, anon, authenticated;
+
+drop trigger if exists trg_products_price_history on products;
+create trigger trg_products_price_history after update of sell_price, cost on products
+  for each row execute function log_product_price_change();
+
 commit;
