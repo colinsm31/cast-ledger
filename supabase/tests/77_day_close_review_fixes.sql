@@ -13,6 +13,13 @@ create function tests.card_sale_at(p_at timestamptz) returns void language sql a
   insert into sales (sold_at, subtotal, tax, tax_rate, payment_method) values (p_at, 20, 1.65, 8.25, 'credit');
 $$;
 
+-- The shop started End of Day three days ago (a drawer was opened and closed);
+-- the list of open days starts there (0128).
+insert into drawer_sessions (drawer_id, business_day, opened_at, float_counts, float_amount,
+                             closed_at, counted_counts, counted_cash)
+select id, tests.today() - 3, tests.at(tests.today() - 3, '09:00'), '{}', 0,
+       tests.at(tests.today() - 3, '18:00'), '{}', 0
+  from drawers order by created_at limit 1;
 -- Sales on three and on one day ago, nothing two days ago.
 select tests.card_sale_at(tests.at(tests.today() - 3, '12:00'));
 select tests.card_sale_at(tests.at(tests.today() - 1, '12:00'));

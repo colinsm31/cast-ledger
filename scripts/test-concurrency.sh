@@ -524,8 +524,14 @@ check "two paid-outs that each empty the drawer" "$n" \
 psql_run -c "select close_drawer((select id from drawer_sessions where drawer_id = '${DRAWER}' and closed_at is null), '{}')" >/dev/null
 
 # 24. A sale rung while its day is being closed (0112): it waits for the close
-#     and is refused, so the Z report never misses a sale of that day.
+#     and is refused, so the Z report never misses a sale of that day. It has to
+#     close today (only today can still take a sale), so it runs only when
+#     today isn't already closed by someone, and the cleanup removes its close
+#     (a close made here has no closed_by; a real one always does).
 RACE_DAY=$(psql_run -c "select shop_day(now())")
+if [[ "$(psql_run -c "select exists (select 1 from day_closes where business_day = '${RACE_DAY}' and reopened_at is null)")" == "t" ]]; then
+  echo "skip   - a sale rung while its day is closed: today (${RACE_DAY}) is already closed on this database"
+else
 n=$(race "select close_day('${RACE_DAY}')" \
          "select record_sale('[{\"product_id\":\"${PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
            '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')")
@@ -534,6 +540,7 @@ check "a sale rung while its day is closed" "$n" \
     ' close(s), ' || (select count(*) from sales where note = '${RUN_TAG}' and payment_method = 'credit'
                        and (sold_at at time zone (select time_zone from settings where id))::date = '${RACE_DAY}') ||
     ' card sale(s) that day'")"
+fi
 
 # 26. Two deliveries checked in at once, each for every unit still open on
 #     the order (0121): the order is locked while one is checked in, so the
