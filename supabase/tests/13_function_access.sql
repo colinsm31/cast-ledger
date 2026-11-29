@@ -31,6 +31,8 @@ select is(
     'is_admin', 'is_staff',
     -- writes: calls require_staff() (0108)
     'open_drawer',
+    -- writes: calls require_staff(), then admins only (0123)
+    'queue_purchase_order_email',
     -- writes: calls require_staff() (0087)
     'queue_receipt_email',
     -- read-only: calls require_staff()
