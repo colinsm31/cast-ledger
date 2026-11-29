@@ -28,7 +28,9 @@
 # and two paid-outs that each take the whole drawer (only one can), two
 # deliveries checked in for the last open units on a purchase order (only one
 # fits), a delivery checked in while its order is being cancelled, and a sale
-# of a product while a delivery of it is being checked in (it mustn't wait).
+# of a product while a delivery of it is being checked in (it mustn't wait),
+# two registers scanning the same product into a stock count (both count),
+# and two registers starting a stock count at once (only one opens).
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -49,7 +51,7 @@ RACKET_5=$(new_id); RACKET_6=$(new_id); JOB_5=$(new_id); JOB_6=$(new_id); STRING
 RACKET_7=$(new_id); JOB_7=$(new_id); CUSTOMER_2=$(new_id); CUSTOMER_3=$(new_id); RACKET_8=$(new_id)
 CUSTOMER_4=$(new_id); RACKET_9=$(new_id)
 ADJUST_PRODUCT=$(new_id); UNIT_PRODUCT=$(new_id); RACQUET_CATEGORY=$(new_id); APPROVAL=$(new_id); HELD=$(new_id)
-DRAWER=$(new_id); VENDOR=$(new_id)
+DRAWER=$(new_id); VENDOR=$(new_id); COUNT_PRODUCT=$(new_id)
 RUN_TAG="concurrency-$(date +%s)"
 # "false" if the setting is somehow missing, so cleanup can always restore it.
 ORIGINAL_BLOCK_OVERSELL=$(psql_run -c "select coalesce((select block_oversell from settings where id), false)::text")
@@ -77,6 +79,7 @@ cleanup() {
     delete from po_lines        where purchase_order_id in (select id from purchase_orders where vendor_id = '${VENDOR}');
     delete from purchase_orders where vendor_id = '${VENDOR}';
     delete from vendors         where id = '${VENDOR}';
+    delete from stock_counts    where note = '${RUN_TAG}';
     delete from notifications   where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from customer_opt_in_changes where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from demo_loans      where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}');
@@ -89,7 +92,7 @@ cleanup() {
     delete from gift_card_txns  where gift_card_id = '${GIFT_CARD}' or sale_id in (select id from run_sales);
     delete from store_credit_txns where customer_id = '${CUSTOMER}';
     delete from inventory_txns  where product_id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
-                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}');
+                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}');
     delete from discount_approvals where id = '${APPROVAL}';
     delete from held_tickets    where id = '${HELD}';
     delete from sale_payments   where sale_id in (select id from run_sales);
@@ -108,7 +111,8 @@ cleanup() {
     delete from gift_cards      where id = '${GIFT_CARD}';
     delete from customers       where id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from products        where id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
-                                             '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${UNIT_PRODUCT}');
+                                             '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${UNIT_PRODUCT}',
+                                             '${COUNT_PRODUCT}');
     delete from categories      where id in ('${CATEGORY}', '${RACQUET_CATEGORY}');
     delete from profiles        where id = '${STAFF}';
     delete from auth.users      where id = '${STAFF}';
@@ -174,6 +178,10 @@ psql_run <<SQL >/dev/null
   insert into inventory_txns (txn_type, product_id, qty) values ('receive', '${ADJUST_PRODUCT}', 1);
   insert into categories (id, name, serialized_default) values ('${RACQUET_CATEGORY}', '${RUN_TAG} units', true);
   insert into products (id, category_id, name, sell_price) values ('${UNIT_PRODUCT}', '${RACQUET_CATEGORY}', 'Unit race', 200);
+  -- A product to count (stock counts, 0131).
+  insert into products (id, category_id, name, sell_price, barcode)
+  values ('${COUNT_PRODUCT}', '${CATEGORY}', 'Count race', 20, '${RUN_TAG}-count');
+  insert into inventory_txns (txn_type, product_id, qty) values ('receive', '${COUNT_PRODUCT}', 5);
 SQL
 
 # Wait until session A (started with PGAPPNAME=$1, process $2) has run its
@@ -605,6 +613,33 @@ if wait_until_holding "$SESSION_28" $!; then
 else
   wait
   failures=$((failures + 1))
+fi
+
+# 29–30 need no other stock count open (only one can be), so they're skipped
+# on a database where someone has left one open.
+OPEN_COUNT=$(psql_run -c "select coalesce((select 'SC-' || number from stock_counts where status = 'open'), '')")
+if [[ -n "$OPEN_COUNT" ]]; then
+  echo "skip   - stock count races: ${OPEN_COUNT} is open on this database"
+else
+# 29. Two registers scan the same product into a stock count at once (0131):
+#     scans add to the line rather than overwrite it, so both are counted.
+COUNT_1=$(psql_run -c "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}')")
+n=$(race "select count_stock_scan('${COUNT_1}', '${RUN_TAG}-count')")
+counted=$(psql_run -c "select coalesce(counted_qty, 0) from stock_count_lines
+  where stock_count_id = '${COUNT_1}' and product_id = '${COUNT_PRODUCT}'")
+if [[ "$n" == "2" && "$counted" == "2.000" ]]; then
+  echo "ok     - the same product scanned into a count by two registers at once (counted ${counted})"
+else
+  echo "FAILED - the same product scanned into a count by two registers at once: ${n} of 2 scans worked, counted ${counted}"
+  failures=$((failures + 1))
+fi
+psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where id = '${COUNT_1}'" >/dev/null
+
+# 30. Two registers start a stock count at once (0131): only one count is open.
+n=$(race "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}')")
+check "two stock counts started at once" "$n" \
+  "$(psql_run -c "select count(*) || ' open' from stock_counts where status = 'open'")"
+psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where note = '${RUN_TAG}' and status = 'open'" >/dev/null
 fi
 
 rm -rf "$RACE_DIR"

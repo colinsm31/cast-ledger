@@ -26,6 +26,8 @@ select is(
     'close_day',
     -- writes: calls require_staff() (0108)
     'close_drawer',
+    -- writes: calls require_staff() (0131)
+    'count_stock_scan',
     'ensure_gift_card',
     -- answer only about the caller
     'is_admin', 'is_staff',
@@ -58,9 +60,13 @@ select is(
     'set_demo_due', 'set_gift_card_active',
     -- writes: calls require_staff(), then admins only (0120)
     'set_purchase_order_status',
+    -- writes: call require_staff() (0131)
+    'set_stock_count_qty', 'set_stock_count_unit_seen',
     'set_unit_barcode', 'set_unit_status',
     -- checks is_admin() first
     'set_user_role',
+    -- writes: calls require_staff() (0131)
+    'start_stock_count',
     -- read-only: call require_staff()
     'string_change_quote', 'string_job_side', 'string_job_strings_price'
   ]::text[],
