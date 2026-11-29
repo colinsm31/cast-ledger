@@ -33,8 +33,7 @@ create temp table receipt1 as
 select receive_purchase_order((select id from po),
   jsonb_build_array(
     jsonb_build_object('po_line_id', (select id from string_line), 'qty', 5),
-    jsonb_build_object('po_line_id', (select id from racquet_line), 'barcodes', jsonb_build_array('RQ-101', '', 'RQ-103')),
-    jsonb_build_object('po_line_id', (select id from racquet_line), 'qty', 0)) - 2,
+    jsonb_build_object('po_line_id', (select id from racquet_line), 'barcodes', jsonb_build_array('RQ-101', '', 'RQ-103'))),
   ' Box 1 of 2 ') as id;
 
 select results_eq(
