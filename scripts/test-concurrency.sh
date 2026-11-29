@@ -25,7 +25,9 @@
 # rung while its drawer is being closed (it's counted, or refused, never lost),
 # a paid-out recorded while its drawer is being closed (likewise), and a sale
 # rung while its day is being closed (it's in the day's report, or refused),
-# and two paid-outs that each take the whole drawer (only one can).
+# and two paid-outs that each take the whole drawer (only one can), two
+# deliveries checked in for the last open units on a purchase order (only one
+# fits), and a delivery checked in while its order is being cancelled.
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -46,7 +48,7 @@ RACKET_5=$(new_id); RACKET_6=$(new_id); JOB_5=$(new_id); JOB_6=$(new_id); STRING
 RACKET_7=$(new_id); JOB_7=$(new_id); CUSTOMER_2=$(new_id); CUSTOMER_3=$(new_id); RACKET_8=$(new_id)
 CUSTOMER_4=$(new_id); RACKET_9=$(new_id)
 ADJUST_PRODUCT=$(new_id); UNIT_PRODUCT=$(new_id); RACQUET_CATEGORY=$(new_id); APPROVAL=$(new_id); HELD=$(new_id)
-DRAWER=$(new_id)
+DRAWER=$(new_id); VENDOR=$(new_id)
 RUN_TAG="concurrency-$(date +%s)"
 # "false" if the setting is somehow missing, so cleanup can always restore it.
 ORIGINAL_BLOCK_OVERSELL=$(psql_run -c "select coalesce((select block_oversell from settings where id), false)::text")
@@ -68,6 +70,12 @@ cleanup() {
     drop function if exists concurrency_test_pause();
     create temp table run_sales as
       select id from sales where customer_id = '${CUSTOMER}' or note = '${RUN_TAG}';
+    delete from po_receipt_lines where po_receipt_id in (select r.id from po_receipts r
+      join purchase_orders o on o.id = r.purchase_order_id where o.vendor_id = '${VENDOR}');
+    delete from po_receipts     where purchase_order_id in (select id from purchase_orders where vendor_id = '${VENDOR}');
+    delete from po_lines        where purchase_order_id in (select id from purchase_orders where vendor_id = '${VENDOR}');
+    delete from purchase_orders where vendor_id = '${VENDOR}';
+    delete from vendors         where id = '${VENDOR}';
     delete from notifications   where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from customer_opt_in_changes where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from demo_loans      where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}');
@@ -526,6 +534,34 @@ check "a sale rung while its day is closed" "$n" \
     ' close(s), ' || (select count(*) from sales where note = '${RUN_TAG}' and payment_method = 'credit'
                        and (sold_at at time zone (select time_zone from settings where id))::date = '${RACE_DAY}') ||
     ' card sale(s) that day'")"
+
+# 26. Two deliveries checked in at once, each for every unit still open on
+#     the order (0121): the order is locked while one is checked in, so the
+#     other sees nothing left open and is refused.
+psql_run -c "insert into vendors (id, name) values ('${VENDOR}', '${RUN_TAG}')" >/dev/null
+new_sent_order() {
+  local po
+  po=$(psql_run -c "select save_purchase_order(null, '${VENDOR}',
+    '[{\"product_id\":\"${PRODUCT}\",\"qty\":4,\"unit_cost\":5}]'::jsonb, null)" | head -1)
+  psql_run -c "select set_purchase_order_status('${po}', 'send')" >/dev/null
+  echo "$po"
+}
+PO_1=$(new_sent_order)
+RECEIVE_ALL="select receive_purchase_order('${PO_1}',
+  jsonb_build_array(jsonb_build_object('po_line_id', (select id from po_lines where purchase_order_id = '${PO_1}'), 'qty', 4)), null)"
+n=$(race "${RECEIVE_ALL}")
+check "two deliveries for the last open units of an order" "$n" \
+  "$(psql_run -c "select qty_received || ' of ' || qty_ordered || ' received' from po_lines where purchase_order_id = '${PO_1}'")"
+
+# 27. A delivery checked in while its order is being cancelled (0121): one
+#     waits for the other, so an order is never cancelled with stock taken in.
+PO_2=$(new_sent_order)
+n=$(race "select set_purchase_order_status('${PO_2}', 'cancel')" \
+         "select receive_purchase_order('${PO_2}',
+           jsonb_build_array(jsonb_build_object('po_line_id', (select id from po_lines where purchase_order_id = '${PO_2}'), 'qty', 1)), null)")
+check "a delivery checked in while its order is cancelled" "$n" \
+  "$(psql_run -c "select status || ', ' || (select qty_received from po_lines where purchase_order_id = o.id) || ' received'
+    from purchase_orders o where id = '${PO_2}'")"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then

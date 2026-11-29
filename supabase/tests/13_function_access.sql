@@ -35,6 +35,8 @@ select is(
     'queue_receipt_email',
     -- read-only: calls require_staff()
     'quote_sale',
+    -- writes: calls require_staff() (0121)
+    'receive_purchase_order',
     'receive_stock', 'receive_units',
     -- writes: calls require_staff() (0110)
     'record_drawer_movement',
