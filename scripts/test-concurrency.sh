@@ -30,7 +30,9 @@
 # fits), a delivery checked in while its order is being cancelled, and a sale
 # of a product while a delivery of it is being checked in (it mustn't wait),
 # two registers scanning the same product into a stock count (both count),
-# and two registers starting a stock count at once (only one opens).
+# two registers starting a stock count at once (only one opens), a sale of a
+# counted product while the count is being posted (it mustn't wait), a scan
+# while the count is posted (refused), and a count posted twice at once.
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -79,7 +81,6 @@ cleanup() {
     delete from po_lines        where purchase_order_id in (select id from purchase_orders where vendor_id = '${VENDOR}');
     delete from purchase_orders where vendor_id = '${VENDOR}';
     delete from vendors         where id = '${VENDOR}';
-    delete from stock_counts    where note = '${RUN_TAG}';
     delete from notifications   where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from customer_opt_in_changes where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from demo_loans      where customer_id in ('${CUSTOMER}', '${CUSTOMER_2}');
@@ -91,8 +92,12 @@ cleanup() {
     delete from refunds         where sale_id in (select id from run_sales);
     delete from gift_card_txns  where gift_card_id = '${GIFT_CARD}' or sale_id in (select id from run_sales);
     delete from store_credit_txns where customer_id = '${CUSTOMER}';
+    -- A count's lines and its adjustments point at each other.
+    update stock_count_lines set inventory_txn_id = null
+     where stock_count_id in (select id from stock_counts where note = '${RUN_TAG}');
     delete from inventory_txns  where product_id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
                                                      '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}');
+    delete from stock_counts    where note = '${RUN_TAG}';
     delete from discount_approvals where id = '${APPROVAL}';
     delete from held_tickets    where id = '${HELD}';
     delete from sale_payments   where sale_id in (select id from run_sales);
@@ -640,6 +645,65 @@ n=$(race "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}
 check "two stock counts started at once" "$n" \
   "$(psql_run -c "select count(*) || ' open' from stock_counts where status = 'open'")"
 psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where note = '${RUN_TAG}' and status = 'open'" >/dev/null
+
+# A count of COUNT_PRODUCT with $1 counted, ready to post.
+new_counted_count() {
+  local count
+  count=$(psql_run -c "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}')" | head -1)
+  psql_run -c "select set_stock_count_qty('${count}', '${COUNT_PRODUCT}', $1)" >/dev/null
+  echo "$count"
+}
+
+# 31. A sale of a counted product while its count is being posted (0132):
+#     posting locks its products "for no key update", which the sale's
+#     key-share lock doesn't wait for. The count was taken before the sale,
+#     so stock ends up at what was counted less the one sold.
+COUNT_2=$(new_counted_count 3)
+SESSION_31="race-a-$$-31"
+( PGAPPNAME="$SESSION_31" psql "$DB_URL" -qAt -v ON_ERROR_STOP=1 \
+    -c "begin; select post_stock_count('${COUNT_2}', null, null); select pg_sleep(${HOLD_SECONDS}); commit;" >/dev/null 2>&1 ) &
+if wait_until_holding "$SESSION_31" $!; then
+  started=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+  sale_ok=1
+  psql_run -c "select record_sale('[{\"product_id\":\"${COUNT_PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+    '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')" >/dev/null || sale_ok=0
+  finished=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+  wait
+  waited=$(perl -e "printf '%.2f', ${finished} - ${started}")
+  on_hand=$(psql_run -c "select on_hand from product_stock where product_id = '${COUNT_PRODUCT}'")
+  if [[ "$sale_ok" == "0" ]]; then
+    echo "FAILED - the sale during a count's posting was refused"
+    failures=$((failures + 1))
+  elif ! perl -e "exit(!(${waited} < ${HOLD_SECONDS} / 2))"; then
+    echo "FAILED - a sale waited ${waited}s for a count of the same product to post"
+    failures=$((failures + 1))
+  elif [[ "$on_hand" != "2.000" ]]; then
+    echo "FAILED - after a sale during posting, on hand is ${on_hand}, not 2 (3 counted, 1 sold)"
+    failures=$((failures + 1))
+  else
+    echo "ok     - a sale isn't held up by a count being posted, and stock comes out right (${waited}s, on hand ${on_hand})"
+  fi
+else
+  wait
+  failures=$((failures + 1))
+fi
+
+# 32. A scan while the count is being posted (0132): posting locks the count,
+#     so the scan waits and is then refused; it can't slip in uncounted.
+COUNT_3=$(new_counted_count 3)
+n=$(race "select post_stock_count('${COUNT_3}', null, null)" \
+         "select count_stock_scan('${COUNT_3}', '${RUN_TAG}-count')")
+check "a scan into a count while it's posted" "$n" \
+  "$(psql_run -c "select status || ', ' || counted_qty || ' counted' from stock_counts c
+    join stock_count_lines l on l.stock_count_id = c.id and l.product_id = '${COUNT_PRODUCT}' where c.id = '${COUNT_3}'")"
+
+# 33. The same count posted by two admins at once (0132): only one posts it,
+#     so its difference (7 counted, 3 on hand) isn't adjusted twice.
+COUNT_4=$(new_counted_count 7)
+n=$(race "select post_stock_count('${COUNT_4}', null, null)")
+check "one count posted twice at once" "$n" \
+  "$(psql_run -c "select count(*) || ' adjustment(s), on hand ' || (select on_hand from product_stock
+    where product_id = '${COUNT_PRODUCT}') from inventory_txns where stock_count_id = '${COUNT_4}'")"
 fi
 
 rm -rf "$RACE_DIR"
