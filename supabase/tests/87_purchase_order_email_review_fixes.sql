@@ -33,9 +33,10 @@ select lives_ok($$ select resend_notification((select id from mail)) $$, 'an adm
 select results_eq($$ select status, body like '%9 × TestBrand Test String 16%' from notifications where id = (select id from mail) $$,
                   $$ values ('queued'::text, true) $$, 'it goes back in the queue with the order as it is now');
 
--- The cap counts each email and each time it was sent again.
+-- The cap counts each email and each time it was sent again (0129: from send_times).
 select tests.clear_authentication();
-update notifications set status = 'failed', finished_at = now(), resend_count = 4 where id = (select id from mail);
+update notifications set status = 'failed', finished_at = now(),
+       send_times = array[now(), now(), now(), now(), now()] where id = (select id from mail);
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
 select throws_ok($$ select resend_notification((select id from mail)) $$, '22023',
                  'PO-' || (select number from purchase_orders) || ' was already emailed 5 times in the last hour; try again later',
@@ -43,7 +44,7 @@ select throws_ok($$ select resend_notification((select id from mail)) $$, '22023
 
 -- A cancelled order: Send again is refused, and a queued email isn't sent.
 select tests.clear_authentication();
-update notifications set resend_count = 0 where id = (select id from mail);
+update notifications set send_times = array[now()] where id = (select id from mail);
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
 create temp table mail2 as select queue_purchase_order_email((select id from po), 'orders@stringhouse.test') as id;
 select set_purchase_order_status((select id from po), 'cancel');

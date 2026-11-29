@@ -27,7 +27,8 @@
 # rung while its day is being closed (it's in the day's report, or refused),
 # and two paid-outs that each take the whole drawer (only one can), two
 # deliveries checked in for the last open units on a purchase order (only one
-# fits), and a delivery checked in while its order is being cancelled.
+# fits), a delivery checked in while its order is being cancelled, and a sale
+# of a product while a delivery of it is being checked in (it mustn't wait).
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -540,6 +541,8 @@ check "a sale rung while its day is closed" "$n" \
     ' close(s), ' || (select count(*) from sales where note = '${RUN_TAG}' and payment_method = 'credit'
                        and (sold_at at time zone (select time_zone from settings where id))::date = '${RACE_DAY}') ||
     ' card sale(s) that day'")"
+# Reopen today straight away (this run's close only), so later races can sell.
+psql_run -c "delete from day_closes where closed_by is null and business_day = '${RACE_DAY}'" >/dev/null
 fi
 
 # 26. Two deliveries checked in at once, each for every unit still open on
@@ -569,6 +572,40 @@ n=$(race "select set_purchase_order_status('${PO_2}', 'cancel')" \
 check "a delivery checked in while its order is cancelled" "$n" \
   "$(psql_run -c "select status || ', ' || (select qty_received from po_lines where purchase_order_id = o.id) || ' received'
     from purchase_orders o where id = '${PO_2}'")"
+
+# 28. A sale of a product while a delivery of it is being checked in (0129):
+#     receiving locks its products "for no key update", which a sale's
+#     key-share lock on the product doesn't wait for. (With FOR UPDATE, 0126,
+#     the sale waited, and a sale ringing two products in the other order could
+#     deadlock with the delivery.) Session A receives and holds; the sale must
+#     finish well within the hold.
+PO_3=$(new_sent_order)
+SESSION_28="race-a-$$-28"
+( PGAPPNAME="$SESSION_28" psql "$DB_URL" -qAt -v ON_ERROR_STOP=1 \
+    -c "begin; select receive_purchase_order('${PO_3}',
+          jsonb_build_array(jsonb_build_object('po_line_id', (select id from po_lines where purchase_order_id = '${PO_3}'), 'qty', 1)), null);
+        select pg_sleep(${HOLD_SECONDS}); commit;" >/dev/null 2>&1 ) &
+if wait_until_holding "$SESSION_28" $!; then
+  started=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+  sale_ok=1
+  psql_run -c "select record_sale('[{\"product_id\":\"${PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+    '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')" >/dev/null || sale_ok=0
+  finished=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+  wait
+  waited=$(perl -e "printf '%.2f', ${finished} - ${started}")
+  if [[ "$sale_ok" == "0" ]]; then
+    echo "FAILED - the sale during a delivery was refused"
+    failures=$((failures + 1))
+  elif perl -e "exit(!(${waited} < ${HOLD_SECONDS} / 2))"; then
+    echo "ok     - a sale isn't held up by a delivery of the same product (${waited}s)"
+  else
+    echo "FAILED - a sale waited ${waited}s for a delivery of the same product to finish"
+    failures=$((failures + 1))
+  fi
+else
+  wait
+  failures=$((failures + 1))
+fi
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
