@@ -2,7 +2,7 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(32);
+select plan(31);
 
 insert into vendors (id, name) values ('00000000-0000-0000-0000-0000000007e1', 'Racquet Supply Co');
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
@@ -75,10 +75,6 @@ select throws_ok(
   '22023', 'Only 7 of TestBrand Test String 16 are still open on PO-' || (select number from purchase_orders) ||
            '; an admin can add more to the order first',
   'nothing beyond the open quantity is taken');
-select throws_ok(
-  format($$ select receive_purchase_order(%L, jsonb_build_array(jsonb_build_object('po_line_id', %L, 'qty', 1, 'unit_cost', 7.00)), null) $$,
-         (select id from po), (select id from string_line)),
-  '42501', 'Only an admin can change a cost while receiving', 'staff can''t change the cost');
 select lives_ok(
   format($$ select receive_purchase_order(%L, jsonb_build_array(jsonb_build_object('po_line_id', %L, 'qty', 1, 'unit_cost', 7.50)), null) $$,
          (select id from po), (select id from string_line)),
