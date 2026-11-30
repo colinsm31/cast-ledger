@@ -28,7 +28,11 @@
 # and two paid-outs that each take the whole drawer (only one can), two
 # deliveries checked in for the last open units on a purchase order (only one
 # fits), a delivery checked in while its order is being cancelled, and a sale
-# of a product while a delivery of it is being checked in (it mustn't wait).
+# of a product while a delivery of it is being checked in (it mustn't wait),
+# two registers scanning the same product into a stock count (both count),
+# two registers starting a stock count at once (only one opens), a sale of a
+# counted product while the count is being posted (it mustn't wait), a scan
+# while the count is posted (refused), and a count posted twice at once.
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -49,7 +53,7 @@ RACKET_5=$(new_id); RACKET_6=$(new_id); JOB_5=$(new_id); JOB_6=$(new_id); STRING
 RACKET_7=$(new_id); JOB_7=$(new_id); CUSTOMER_2=$(new_id); CUSTOMER_3=$(new_id); RACKET_8=$(new_id)
 CUSTOMER_4=$(new_id); RACKET_9=$(new_id)
 ADJUST_PRODUCT=$(new_id); UNIT_PRODUCT=$(new_id); RACQUET_CATEGORY=$(new_id); APPROVAL=$(new_id); HELD=$(new_id)
-DRAWER=$(new_id); VENDOR=$(new_id)
+DRAWER=$(new_id); VENDOR=$(new_id); COUNT_PRODUCT=$(new_id)
 RUN_TAG="concurrency-$(date +%s)"
 # "false" if the setting is somehow missing, so cleanup can always restore it.
 ORIGINAL_BLOCK_OVERSELL=$(psql_run -c "select coalesce((select block_oversell from settings where id), false)::text")
@@ -88,8 +92,12 @@ cleanup() {
     delete from refunds         where sale_id in (select id from run_sales);
     delete from gift_card_txns  where gift_card_id = '${GIFT_CARD}' or sale_id in (select id from run_sales);
     delete from store_credit_txns where customer_id = '${CUSTOMER}';
+    -- A count's lines and its adjustments point at each other.
+    update stock_count_lines set inventory_txn_id = null
+     where stock_count_id in (select id from stock_counts where note = '${RUN_TAG}');
     delete from inventory_txns  where product_id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
-                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}');
+                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}');
+    delete from stock_counts    where note = '${RUN_TAG}';
     delete from discount_approvals where id = '${APPROVAL}';
     delete from held_tickets    where id = '${HELD}';
     delete from sale_payments   where sale_id in (select id from run_sales);
@@ -108,7 +116,8 @@ cleanup() {
     delete from gift_cards      where id = '${GIFT_CARD}';
     delete from customers       where id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from products        where id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
-                                             '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${UNIT_PRODUCT}');
+                                             '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${UNIT_PRODUCT}',
+                                             '${COUNT_PRODUCT}');
     delete from categories      where id in ('${CATEGORY}', '${RACQUET_CATEGORY}');
     delete from profiles        where id = '${STAFF}';
     delete from auth.users      where id = '${STAFF}';
@@ -174,6 +183,10 @@ psql_run <<SQL >/dev/null
   insert into inventory_txns (txn_type, product_id, qty) values ('receive', '${ADJUST_PRODUCT}', 1);
   insert into categories (id, name, serialized_default) values ('${RACQUET_CATEGORY}', '${RUN_TAG} units', true);
   insert into products (id, category_id, name, sell_price) values ('${UNIT_PRODUCT}', '${RACQUET_CATEGORY}', 'Unit race', 200);
+  -- A product to count (stock counts, 0131).
+  insert into products (id, category_id, name, sell_price, barcode)
+  values ('${COUNT_PRODUCT}', '${CATEGORY}', 'Count race', 20, '${RUN_TAG}-count');
+  insert into inventory_txns (txn_type, product_id, qty) values ('receive', '${COUNT_PRODUCT}', 5);
 SQL
 
 # Wait until session A (started with PGAPPNAME=$1, process $2) has run its
@@ -605,6 +618,114 @@ if wait_until_holding "$SESSION_28" $!; then
 else
   wait
   failures=$((failures + 1))
+fi
+
+# 29–34 need no other stock count open (only one can be), so they're skipped
+# on a database where someone has left one open.
+OPEN_COUNT=$(psql_run -c "select coalesce((select 'SC-' || number from stock_counts where status = 'open'), '')")
+if [[ -n "$OPEN_COUNT" ]]; then
+  echo "skip   - stock count races: ${OPEN_COUNT} is open on this database"
+else
+# 29. Two registers scan the same product into a stock count at once (0131):
+#     scans add to the line rather than overwrite it, so both are counted.
+COUNT_1=$(psql_run -c "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}')")
+n=$(race "select count_stock_scan('${COUNT_1}', '${RUN_TAG}-count')")
+counted=$(psql_run -c "select coalesce(counted_qty, 0) from stock_count_lines
+  where stock_count_id = '${COUNT_1}' and product_id = '${COUNT_PRODUCT}'")
+if [[ "$n" == "2" && "$counted" == "2.000" ]]; then
+  echo "ok     - the same product scanned into a count by two registers at once (counted ${counted})"
+else
+  echo "FAILED - the same product scanned into a count by two registers at once: ${n} of 2 scans worked, counted ${counted}"
+  failures=$((failures + 1))
+fi
+psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where id = '${COUNT_1}'" >/dev/null
+
+# 30. Two registers start a stock count at once (0131): only one count is open.
+n=$(race "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}')")
+check "two stock counts started at once" "$n" \
+  "$(psql_run -c "select count(*) || ' open' from stock_counts where status = 'open'")"
+psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where note = '${RUN_TAG}' and status = 'open'" >/dev/null
+
+# A count of COUNT_PRODUCT with $1 counted, ready to post.
+new_counted_count() {
+  local count
+  count=$(psql_run -c "select start_stock_count(array['${CATEGORY}'::uuid], null, '${RUN_TAG}')" | head -1)
+  psql_run -c "select set_stock_count_qty('${count}', '${COUNT_PRODUCT}', $1)" >/dev/null
+  echo "$count"
+}
+
+# 31. A sale of a counted product while its count is being posted (0132,
+#     0133): posting doesn't lock the count's products, so the sale doesn't
+#     wait, with oversell blocking off or on. The count was taken before the
+#     sale, so stock ends up at what was counted less the one sold.
+sale_during_post() {
+  local mode="$1" count session started finished waited sale_ok on_hand
+  psql_run -c "update settings set block_oversell = ${mode} where id" >/dev/null
+  count=$(new_counted_count 3)
+  session="race-a-$$-31-${mode}"
+  ( PGAPPNAME="$session" psql "$DB_URL" -qAt -v ON_ERROR_STOP=1 \
+      -c "begin; select post_stock_count('${count}', null, null); select pg_sleep(${HOLD_SECONDS}); commit;" >/dev/null 2>&1 ) &
+  if wait_until_holding "$session" $!; then
+    started=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    sale_ok=1
+    psql_run -c "select record_sale('[{\"product_id\":\"${COUNT_PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+      '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')" >/dev/null || sale_ok=0
+    finished=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    wait
+    waited=$(perl -e "printf '%.2f', ${finished} - ${started}")
+    on_hand=$(psql_run -c "select on_hand from product_stock where product_id = '${COUNT_PRODUCT}'")
+    if [[ "$sale_ok" == "0" ]]; then
+      echo "FAILED - the sale during a count's posting was refused (block overselling ${mode})"
+      failures=$((failures + 1))
+    elif ! perl -e "exit(!(${waited} < ${HOLD_SECONDS} / 2))"; then
+      echo "FAILED - a sale waited ${waited}s for a count of the same product to post (block overselling ${mode})"
+      failures=$((failures + 1))
+    elif [[ "$on_hand" != "2.000" ]]; then
+      echo "FAILED - after a sale during posting, on hand is ${on_hand}, not 2 (3 counted, 1 sold; block overselling ${mode})"
+      failures=$((failures + 1))
+    else
+      echo "ok     - a sale isn't held up by a count being posted, and stock comes out right (block overselling ${mode}, ${waited}s, on hand ${on_hand})"
+    fi
+  else
+    wait
+    failures=$((failures + 1))
+  fi
+}
+sale_during_post false
+sale_during_post true
+psql_run -c "update settings set block_oversell = false where id" >/dev/null
+
+# 32. A scan while the count is being posted (0132): posting locks the count,
+#     so the scan waits and is then refused; it can't slip in uncounted.
+COUNT_3=$(new_counted_count 3)
+n=$(race "select post_stock_count('${COUNT_3}', null, null)" \
+         "select count_stock_scan('${COUNT_3}', '${RUN_TAG}-count')")
+check "a scan into a count while it's posted" "$n" \
+  "$(psql_run -c "select status || ', ' || counted_qty || ' counted' from stock_counts c
+    join stock_count_lines l on l.stock_count_id = c.id and l.product_id = '${COUNT_PRODUCT}' where c.id = '${COUNT_3}'")"
+
+# 33. The same count posted by two admins at once (0132): only one posts it,
+#     so its difference (7 counted, 3 on hand) isn't adjusted twice.
+COUNT_4=$(new_counted_count 7)
+n=$(race "select post_stock_count('${COUNT_4}', null, null)")
+check "one count posted twice at once" "$n" \
+  "$(psql_run -c "select count(*) || ' adjustment(s), on hand ' || (select on_hand from product_stock
+    where product_id = '${COUNT_PRODUCT}') from inventory_txns where stock_count_id = '${COUNT_4}'")"
+
+# 34. Two registers scan a product from outside the count's area at the same
+#     moment, the first scans of it (0131, 0133): one extra line is added and
+#     both scans count.
+COUNT_5=$(psql_run -c "select start_stock_count(array['${RACQUET_CATEGORY}'::uuid], null, '${RUN_TAG}')")
+n=$(race "select count_stock_scan('${COUNT_5}', '${RUN_TAG}-count')")
+lines=$(psql_run -c "select count(*) || ' line(s), counted ' || coalesce(max(counted_qty), 0) || ', in area ' || bool_or(in_area)
+  from stock_count_lines where stock_count_id = '${COUNT_5}' and product_id = '${COUNT_PRODUCT}'")
+if [[ "$n" == "2" && "$lines" == "1 line(s), counted 2.000, in area false" ]]; then
+  echo "ok     - an out-of-area product first scanned by two registers at once (${lines})"
+else
+  echo "FAILED - an out-of-area product first scanned by two registers at once: ${n} of 2 scans worked (${lines})"
+  failures=$((failures + 1))
+fi
+psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where id = '${COUNT_5}'" >/dev/null
 fi
 
 rm -rf "$RACE_DIR"

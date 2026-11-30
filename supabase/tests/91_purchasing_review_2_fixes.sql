@@ -2,7 +2,7 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(10);
+select plan(11);
 
 insert into vendors (id, name, email) values ('00000000-0000-0000-0000-0000000007e1', 'String House', 'orders@stringhouse.test');
 
@@ -16,8 +16,9 @@ select set_purchase_order_status((select id from po), 'send');
 select throws_ok(
   $$ select receive_purchase_order((select id from po),
        jsonb_build_array(jsonb_build_object('po_line_id', (select id from po_lines), 'barcodes', '["RQ-OLD"]'::jsonb)), null) $$,
-  '22023', 'Barcode RQ-OLD is already in use', 'a barcode already on a unit is named, not a raw duplicate error');
-select ok((select prosrc like '%for no key update%' and prosrc not like '%order by id\n   for update;%'
+  'P0001', 'Barcode RQ-OLD is already the barcode of a TestBrand Test Racquet 100 unit',
+  'a barcode already on a unit is named, not a raw duplicate error (the barcode guard, 0134)');
+select ok((select prosrc ~ 'from products[^;]*\sfor no key update;' and prosrc !~ 'from products[^;]*\sfor update;'
              from pg_proc where proname = 'receive_purchase_order'),
           'receiving locks its products "for no key update" (race 28 shows a sale isn''t held up)');
 
@@ -94,9 +95,13 @@ select results_eq(
   $$ values (38.00::numeric, -23.75::numeric, -14.25::numeric) $$,
   'a refund splits by the line as it stood then; a later give-back doesn''t change it');
 select results_eq(
-  $$ select refunds, strings_revenue from report_stringing_summary('2026-10-19Z', '2026-10-21Z') $$,
-  $$ values (10.00::numeric, -10.00::numeric) $$,
-  'the later give-back is all strings, in its own period');
+  $$ select refunds, strings_revenue, labor_revenue from report_stringing_summary('2026-10-19Z', '2026-10-21Z') $$,
+  $$ values (10.00::numeric, -6.25::numeric, -3.75::numeric) $$,
+  'the later give-back takes back only the strings left on the line, the rest labour (0134)');
+select results_eq(
+  $$ select refunds, strings_revenue, labor_revenue from report_stringing_summary('2026-09-01Z', '2026-11-01Z') $$,
+  $$ values (48.00::numeric, 0.00::numeric, 0.00::numeric) $$,
+  'over all time, a line refunded in full gives back exactly its strings and labour');
 
 select * from finish();
 rollback;

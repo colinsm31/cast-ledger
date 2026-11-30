@@ -19,6 +19,8 @@ select is(
     'add_store_credit', 'adjust_gift_card', 'adjust_stock', 'advance_string_job',
     -- writes: calls require_staff() (0068)
     'assign_unit_label',
+    -- writes: calls require_staff(), then admins only (0132)
+    'cancel_stock_count',
     'cancel_string_job', 'change_paid_string_job',
     -- writes: call require_staff() (0071)
     'check_in_demo', 'check_out_demo',
@@ -26,11 +28,15 @@ select is(
     'close_day',
     -- writes: calls require_staff() (0108)
     'close_drawer',
+    -- writes: calls require_staff() (0131)
+    'count_stock_scan',
     'ensure_gift_card',
     -- answer only about the caller
     'is_admin', 'is_staff',
     -- writes: calls require_staff() (0108)
     'open_drawer',
+    -- writes: calls require_staff(), then admins only (0132)
+    'post_stock_count',
     -- writes: calls require_staff(), then admins only (0123)
     'queue_purchase_order_email',
     -- writes: calls require_staff() (0087)
@@ -58,9 +64,15 @@ select is(
     'set_demo_due', 'set_gift_card_active',
     -- writes: calls require_staff(), then admins only (0120)
     'set_purchase_order_status',
+    -- writes: call require_staff() (0131)
+    'set_stock_count_qty', 'set_stock_count_unit_seen',
     'set_unit_barcode', 'set_unit_status',
     -- checks is_admin() first
     'set_user_role',
+    -- writes: calls require_staff() (0131)
+    'start_stock_count',
+    -- read-only: calls require_staff(), then admins only while the count is open (0133)
+    'stock_count_review',
     -- read-only: call require_staff()
     'string_change_quote', 'string_job_side', 'string_job_strings_price'
   ]::text[],

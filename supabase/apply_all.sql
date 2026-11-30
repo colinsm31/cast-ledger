@@ -29277,4 +29277,2098 @@ drop trigger if exists trg_products_price_history on products;
 create trigger trg_products_price_history after update of sell_price, cost on products
   for each row execute function log_product_price_change();
 
+-- >>> supabase/migrations/0131_stock_counts.sql
+-- =============================================================================
+-- 0131_stock_counts.sql — count the store with a scanner (AceStock, Phase 4D)
+--
+-- Adds:
+--   1. stock_counts — one count of the whole store or part of it (some
+--      categories and/or brands), numbered SC-1001, SC-1002… Stored statuses:
+--      open → posted, or cancelled. One count is open at a time; several
+--      people can scan into it from different registers.
+--   2. stock_count_lines — one per product in the count. The products in the
+--      count's area are listed when it starts (active ones, and inactive ones
+--      that still have stock); a product scanned from outside the area is
+--      added as an extra line. counted_qty is what's been counted so far
+--      (null = not counted yet); counted_at is when the line was first counted
+--      by scanning, or when its number was typed, which posting (0132) uses to
+--      allow for sales made while the count goes on.
+--   3. stock_count_units — the racquet frames seen in the count, by their own
+--      barcode (or ticked by hand for a frame without one).
+--   4. start_stock_count(category_ids, brands, note) — any staff member.
+--   5. count_stock_scan(count, code) — a product's UPC adds 1; a frame's
+--      barcode marks that frame seen. Scans add up, so two people scanning the
+--      same product on two shelves both count.
+--   6. set_stock_count_qty(count, product, qty) — type a product's number
+--      (whole or half units; null clears it).
+--   7. set_stock_count_unit_seen(count, unit, seen) — tick a frame by hand.
+--   8. stock_count_frames — the frames a count is looking for, seen or not.
+--
+-- Everyone signed in reads counts; they change only through the functions.
+-- Scans lock the count FOR SHARE, so scans from several registers run side by
+-- side, while posting or cancelling (0132), which locks it FOR UPDATE, waits
+-- for them and they for it. Re-runnable.
+-- =============================================================================
+
+-- 1. Counts --------------------------------------------------------------------
+create sequence if not exists stock_count_number_seq start with 1001;
+
+create table if not exists stock_counts (
+  id            uuid primary key default gen_random_uuid(),
+  number        integer not null unique default nextval('stock_count_number_seq'),
+  status        text not null default 'open' check (status in ('open', 'posted', 'cancelled')),
+  category_ids  uuid[] not null default '{}',
+  brands        text[] not null default '{}',
+  note          text check (char_length(note) <= 1000),
+  started_by    uuid default auth.uid() references profiles (id),
+  started_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now(),
+  posted_at     timestamptz,
+  posted_by     uuid references profiles (id),
+  cancelled_at  timestamptz,
+  cancelled_by  uuid references profiles (id),
+  constraint ck_stock_counts_posted check ((status = 'posted') = (posted_at is not null)),
+  constraint ck_stock_counts_cancelled check ((status = 'cancelled') = (cancelled_at is not null))
+);
+alter sequence stock_count_number_seq owned by stock_counts.number;
+comment on table stock_counts is 'A count of the store or part of it, numbered SC-<number> (0131)';
+-- One open count at a time.
+create unique index if not exists uq_stock_counts_one_open on stock_counts ((true)) where status = 'open';
+create index if not exists idx_stock_counts_started on stock_counts (started_at desc);
+
+drop trigger if exists trg_stock_counts_updated_at on stock_counts;
+create trigger trg_stock_counts_updated_at before update on stock_counts
+  for each row execute function set_updated_at();
+
+alter table stock_counts enable row level security;
+drop policy if exists stock_counts_staff_select on stock_counts;
+create policy stock_counts_staff_select on stock_counts for select to authenticated using (is_staff());
+revoke all on stock_counts from anon, authenticated;
+grant select on stock_counts to authenticated;
+revoke all on sequence stock_count_number_seq from anon, authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on stock_counts;
+create trigger trg_enforce_staff_writer before insert or update or delete on stock_counts
+  for each statement execute function enforce_staff_writer();
+
+-- 2. Lines -----------------------------------------------------------------------
+create table if not exists stock_count_lines (
+  id              uuid primary key default gen_random_uuid(),
+  stock_count_id  uuid not null references stock_counts (id) on delete cascade,
+  product_id      uuid not null references products (id),
+  in_area         boolean not null,
+  counted_qty     numeric(14, 3) check (counted_qty >= 0 and counted_qty <= 99999),
+  counted_at      timestamptz,
+  counted_by      uuid references profiles (id),
+  reason          text check (char_length(reason) <= 200),
+  constraint ck_stock_count_lines_counted check ((counted_qty is null) = (counted_at is null)),
+  constraint uq_stock_count_lines_product unique (stock_count_id, product_id)
+);
+comment on table stock_count_lines is 'What a stock count found of each product (0131)';
+create index if not exists idx_stock_count_lines_product on stock_count_lines (product_id);
+
+alter table stock_count_lines enable row level security;
+drop policy if exists stock_count_lines_staff_select on stock_count_lines;
+create policy stock_count_lines_staff_select on stock_count_lines for select to authenticated using (is_staff());
+revoke all on stock_count_lines from anon, authenticated;
+grant select on stock_count_lines to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on stock_count_lines;
+create trigger trg_enforce_staff_writer before insert or update or delete on stock_count_lines
+  for each statement execute function enforce_staff_writer();
+
+-- 3. Frames seen ------------------------------------------------------------------
+create table if not exists stock_count_units (
+  stock_count_id   uuid not null references stock_counts (id) on delete cascade,
+  product_unit_id  uuid not null references product_units (id),
+  seen_at          timestamptz not null default now(),
+  seen_by          uuid default auth.uid() references profiles (id),
+  primary key (stock_count_id, product_unit_id)
+);
+comment on table stock_count_units is 'The racquet frames a stock count found (0131)';
+create index if not exists idx_stock_count_units_unit on stock_count_units (product_unit_id);
+
+alter table stock_count_units enable row level security;
+drop policy if exists stock_count_units_staff_select on stock_count_units;
+create policy stock_count_units_staff_select on stock_count_units for select to authenticated using (is_staff());
+revoke all on stock_count_units from anon, authenticated;
+grant select on stock_count_units to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on stock_count_units;
+create trigger trg_enforce_staff_writer before insert or update or delete on stock_count_units
+  for each statement execute function enforce_staff_writer();
+
+-- 4. Internal helpers ----------------------------------------------------------------
+-- Whether a product is in a count's area: empty lists mean "all".
+create or replace function stock_count_area_has(
+  p_category_ids uuid[],
+  p_brands       text[],
+  p_category_id  uuid,
+  p_brand        text
+)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select (cardinality(p_category_ids) = 0 or p_category_id = any(p_category_ids))
+     and (cardinality(p_brands) = 0 or coalesce(btrim(p_brand), '') = any(p_brands));
+$$;
+revoke all on function stock_count_area_has(uuid[], text[], uuid, text) from public, anon, authenticated;
+
+-- The open count, locked FOR SHARE (scans side by side; posting waits). Refuses
+-- a count that's posted, cancelled or unknown.
+create or replace function lock_open_stock_count(p_count_id uuid)
+returns stock_counts
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_count stock_counts%rowtype;
+begin
+  select * into v_count from stock_counts where id = p_count_id for share;
+  if not found then
+    raise exception 'Stock count not found' using errcode = 'P0002';
+  end if;
+  if v_count.status <> 'open' then
+    raise exception 'SC-% is %; nothing more can be counted in it', v_count.number, v_count.status
+      using errcode = '22023';
+  end if;
+  return v_count;
+end;
+$$;
+revoke all on function lock_open_stock_count(uuid) from public, anon, authenticated;
+
+-- The count's line for a product, added as an extra line when it's from
+-- outside the area. Returns the line's id.
+create or replace function ensure_stock_count_line(p_count stock_counts, p_product_id uuid)
+returns uuid
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_id uuid;
+begin
+  select id into v_id from stock_count_lines
+   where stock_count_id = p_count.id and product_id = p_product_id;
+  if found then
+    return v_id;
+  end if;
+  insert into stock_count_lines (stock_count_id, product_id, in_area)
+  select p_count.id, p.id, stock_count_area_has(p_count.category_ids, p_count.brands, p.category_id, p.brand)
+    from products p where p.id = p_product_id
+  on conflict (stock_count_id, product_id) do nothing
+  returning id into v_id;
+  if v_id is null then
+    -- Added by another register a moment ago.
+    select id into v_id from stock_count_lines
+     where stock_count_id = p_count.id and product_id = p_product_id;
+  end if;
+  return v_id;
+end;
+$$;
+revoke all on function ensure_stock_count_line(stock_counts, uuid) from public, anon, authenticated;
+
+-- 5. start_stock_count ------------------------------------------------------------------
+create or replace function start_stock_count(
+  p_category_ids uuid[],
+  p_brands       text[],
+  p_note         text
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_categories uuid[];
+  v_brands     text[];
+  v_note       text := nullif(btrim(coalesce(p_note, '')), '');
+  v_open       integer;
+  v_count      stock_counts%rowtype;
+  v_lines      integer;
+begin
+  perform require_staff();
+
+  select coalesce(array_agg(distinct c order by c), '{}') into v_categories
+    from unnest(coalesce(p_category_ids, '{}')) c where c is not null;
+  if exists (select 1 from unnest(v_categories) c where not exists (select 1 from categories where id = c)) then
+    raise exception 'One of the chosen categories no longer exists' using errcode = '22023';
+  end if;
+  -- An empty brand ('') is "(No brand)".
+  select coalesce(array_agg(distinct btrim(b) order by btrim(b)), '{}') into v_brands
+    from unnest(coalesce(p_brands, '{}')) b where b is not null;
+  if char_length(coalesce(v_note, '')) > 1000 then
+    raise exception 'Keep the note to 1000 characters' using errcode = '22023';
+  end if;
+
+  select number into v_open from stock_counts where status = 'open';
+  if found then
+    raise exception 'SC-% is still open; post or cancel it before starting another', v_open using errcode = '22023';
+  end if;
+
+  begin
+    insert into stock_counts (category_ids, brands, note) values (v_categories, v_brands, v_note)
+      returning * into v_count;
+  exception when unique_violation then
+    -- Another register started one at the same moment.
+    select number into v_open from stock_counts where status = 'open';
+    raise exception 'SC-% is still open; post or cancel it before starting another', v_open using errcode = '22023';
+  end;
+
+  insert into stock_count_lines (stock_count_id, product_id, in_area)
+  select v_count.id, p.id, true
+    from products p
+    join product_stock s on s.product_id = p.id
+   where stock_count_area_has(v_categories, v_brands, p.category_id, p.brand)
+     and (p.is_active or s.on_hand <> 0);
+  get diagnostics v_lines = row_count;
+  if v_lines = 0 then
+    raise exception 'No products are in that part of the store' using errcode = '22023';
+  end if;
+
+  return v_count.id;
+end;
+$$;
+revoke all on function start_stock_count(uuid[], text[], text) from public, anon;
+grant execute on function start_stock_count(uuid[], text[], text) to authenticated;
+
+-- 6. count_stock_scan ----------------------------------------------------------------------
+-- Returns what was counted:
+--   {"kind": "product", "product_id", "label", "counted_qty", "in_area"}
+--   {"kind": "unit", "unit_id", "product_id", "label", "barcode", "unit_status",
+--    "already_seen", "in_area"}
+create or replace function count_stock_scan(p_count_id uuid, p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count   stock_counts%rowtype;
+  v_match   record;
+  v_line_id uuid;
+  v_line    stock_count_lines%rowtype;
+  v_label   text;
+  v_seen    boolean;
+  v_code    text := btrim(coalesce(p_code, ''));
+begin
+  perform require_staff();
+  v_count := lock_open_stock_count(p_count_id);
+
+  if v_code = '' then
+    raise exception 'Scan or type a barcode' using errcode = '22023';
+  end if;
+  select * into v_match from resolve_barcode(v_code) limit 1;
+  v_label := trim(coalesce(v_match.brand || ' ', '') || coalesce(v_match.name, ''));
+
+  case v_match.kind
+    when 'product' then
+      if v_match.is_serialized then
+        raise exception '% is counted by frame; scan each frame''s own label', v_label using errcode = '22023';
+      end if;
+      v_line_id := ensure_stock_count_line(v_count, v_match.id);
+      update stock_count_lines
+         set counted_qty = coalesce(counted_qty, 0) + 1,
+             counted_at = coalesce(counted_at, now()),
+             counted_by = auth.uid()
+       where id = v_line_id
+       returning * into v_line;
+      return jsonb_build_object('kind', 'product', 'product_id', v_match.id, 'label', v_label,
+                                'counted_qty', v_line.counted_qty, 'in_area', v_line.in_area);
+    when 'unit' then
+      v_line_id := ensure_stock_count_line(v_count, v_match.product_id);
+      insert into stock_count_units (stock_count_id, product_unit_id) values (v_count.id, v_match.id)
+      on conflict do nothing;
+      v_seen := not found;
+      select * into v_line from stock_count_lines where id = v_line_id;
+      return jsonb_build_object('kind', 'unit', 'unit_id', v_match.id, 'product_id', v_match.product_id,
+                                'label', v_label, 'barcode', v_match.code, 'unit_status', v_match.unit_status,
+                                'already_seen', v_seen, 'in_area', v_line.in_area);
+    when 'racket' then
+      raise exception '% is a customer''s racquet tag, not stock', v_code using errcode = '22023';
+    when 'gift_card' then
+      raise exception '% is a gift card, not stock', v_code using errcode = '22023';
+    when 'job' then
+      raise exception '% is a string job tag, not stock', v_code using errcode = '22023';
+    else
+      raise exception 'No product or frame has the barcode %', v_code using errcode = '22023';
+  end case;
+end;
+$$;
+revoke all on function count_stock_scan(uuid, text) from public, anon;
+grant execute on function count_stock_scan(uuid, text) to authenticated;
+
+-- 7. set_stock_count_qty ---------------------------------------------------------------------
+-- A typed number replaces what's been counted, as a fresh count of the product
+-- at this moment. Null clears it (not counted). Returns the new number.
+create or replace function set_stock_count_qty(p_count_id uuid, p_product_id uuid, p_qty numeric)
+returns numeric
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count   stock_counts%rowtype;
+  v_product products%rowtype;
+  v_line_id uuid;
+begin
+  perform require_staff();
+  v_count := lock_open_stock_count(p_count_id);
+
+  select * into v_product from products where id = p_product_id;
+  if not found then
+    raise exception 'Unknown product' using errcode = '22023';
+  end if;
+  if v_product.is_serialized then
+    raise exception '% is counted by frame; scan each frame''s own label',
+      trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+  end if;
+  if p_qty is not null then
+    perform require_half_units(p_qty, 'Quantity');
+    if p_qty < 0 then
+      raise exception 'A count can''t be below 0' using errcode = '22023';
+    end if;
+    if p_qty > 99999 then
+      raise exception 'A count can be at most 99999' using errcode = '22023';
+    end if;
+  end if;
+
+  v_line_id := ensure_stock_count_line(v_count, p_product_id);
+  update stock_count_lines
+     set counted_qty = p_qty,
+         counted_at = case when p_qty is null then null else now() end,
+         counted_by = case when p_qty is null then null else auth.uid() end
+   where id = v_line_id;
+  return p_qty;
+end;
+$$;
+revoke all on function set_stock_count_qty(uuid, uuid, numeric) from public, anon;
+grant execute on function set_stock_count_qty(uuid, uuid, numeric) to authenticated;
+
+-- 8. set_stock_count_unit_seen -------------------------------------------------------------
+-- Tick (or untick) a frame by hand, for frames without a barcode or a
+-- mis-scan. Returns whether it's now seen.
+create or replace function set_stock_count_unit_seen(p_count_id uuid, p_unit_id uuid, p_seen boolean)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count   stock_counts%rowtype;
+  v_product uuid;
+begin
+  perform require_staff();
+  v_count := lock_open_stock_count(p_count_id);
+  if p_seen is null then
+    raise exception 'Say whether the frame was seen' using errcode = '22023';
+  end if;
+  select product_id into v_product from product_units where id = p_unit_id;
+  if not found then
+    raise exception 'Unknown frame' using errcode = '22023';
+  end if;
+
+  if p_seen then
+    perform ensure_stock_count_line(v_count, v_product);
+    insert into stock_count_units (stock_count_id, product_unit_id) values (v_count.id, p_unit_id)
+    on conflict do nothing;
+  else
+    delete from stock_count_units where stock_count_id = v_count.id and product_unit_id = p_unit_id;
+  end if;
+  return p_seen;
+end;
+$$;
+revoke all on function set_stock_count_unit_seen(uuid, uuid, boolean) from public, anon;
+grant execute on function set_stock_count_unit_seen(uuid, uuid, boolean) to authenticated;
+
+-- 9. stock_count_frames ----------------------------------------------------------------------
+-- The racquet frames a count is looking for: every in-stock frame of a racquet
+-- in the count, plus any frame scanned that isn't in stock. Runs with the
+-- reader's rights.
+create or replace view stock_count_frames with (security_invoker = true) as
+select l.stock_count_id,
+       u.id          as product_unit_id,
+       u.product_id,
+       u.barcode,
+       u.status,
+       u.created_at,
+       s.product_unit_id is not null as seen,
+       s.seen_at
+  from stock_count_lines l
+  join products p on p.id = l.product_id and p.is_serialized
+  join product_units u on u.product_id = l.product_id
+  left join stock_count_units s on s.stock_count_id = l.stock_count_id and s.product_unit_id = u.id
+ where u.status = 'in_stock' or s.product_unit_id is not null;
+comment on view stock_count_frames is 'The frames a stock count is looking for, and whether each was seen (0131)';
+revoke all on stock_count_frames from anon, authenticated;
+grant select on stock_count_frames to authenticated;
+
+-- >>> supabase/migrations/0132_post_stock_counts.sql
+-- =============================================================================
+-- 0132_post_stock_counts.sql — review a stock count and post it
+--                              (AceStock, Phase 4D)
+--
+-- Adds:
+--   1. inventory_txns.stock_count_id and unit_status_changes.stock_count_id:
+--      the count an adjustment or a frame's change came from.
+--      log_unit_status (as in 0067) also records the count, read from
+--      acestock.unit_stock_count_id like the reason.
+--   2. stock_count_lines gains what posting found: expected_qty, unit_cost
+--      and the adjustment (inventory_txn_id).
+--   3. stock_count_frames (as in 0131) gains outcome: found, back_in_stock
+--      (a retired frame seen), check (seen but sold, a demo or on loan),
+--      missing (in stock, not seen) or new (received after the count began,
+--      so it isn't counted as missing).
+--   4. stock_count_review(count) — each line's counted and expected number,
+--      the difference and its value at cost. The shop stays open while
+--      counting, so "expected" is what was on hand when the line was counted:
+--      on hand now, less every stock movement since then. A sale after a
+--      shelf was counted isn't a shortage.
+--   5. post_stock_count(count, zero_product_ids, reasons) — admins only.
+--      Products listed in zero_product_ids that weren't counted count as 0;
+--      other uncounted products are left as they are. Each difference is
+--      posted as an 'adjust' with the note "Stock count SC-1001" and the
+--      optional reason; missing frames are retired and frames found retired
+--      go back in stock, with the same note. Frames seen but sold, a demo or
+--      on loan are left for staff to check. Reasons are never required.
+--   6. cancel_stock_count(count) — admins only; nothing changes.
+--
+-- Posting locks the count FOR UPDATE (so it waits for scans in progress and
+-- later scans are refused), then the count's products FOR NO KEY UPDATE in id
+-- order, which a sale's key-share lock on a product doesn't wait for (0129).
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Where an adjustment or a frame's change came from ---------------------------
+alter table inventory_txns add column if not exists stock_count_id uuid references stock_counts (id);
+create index if not exists idx_inventory_txns_stock_count on inventory_txns (stock_count_id) where stock_count_id is not null;
+
+alter table unit_status_changes add column if not exists stock_count_id uuid references stock_counts (id);
+create index if not exists idx_unit_status_changes_stock_count on unit_status_changes (stock_count_id)
+  where stock_count_id is not null;
+
+create or replace function log_unit_status()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if tg_op = 'UPDATE' and new.status is not distinct from old.status then
+    return new;
+  end if;
+  insert into unit_status_changes (product_unit_id, from_status, to_status, reason, sale_id, refund_id, changed_by,
+                                   stock_count_id)
+  values (
+    new.id,
+    case when tg_op = 'UPDATE' then old.status end,
+    new.status,
+    nullif(current_setting('acestock.unit_status_reason', true), ''),
+    case when new.status = 'sold' then new.sale_id end,
+    nullif(current_setting('acestock.unit_refund_id', true), '')::uuid,
+    auth.uid(),
+    nullif(current_setting('acestock.unit_stock_count_id', true), '')::uuid
+  );
+  return new;
+end;
+$$;
+revoke all on function log_unit_status() from public, anon, authenticated;
+
+-- 2. What posting found -------------------------------------------------------------
+alter table stock_count_lines add column if not exists expected_qty numeric(14, 3);
+alter table stock_count_lines add column if not exists unit_cost numeric(12, 2);
+alter table stock_count_lines add column if not exists inventory_txn_id uuid references inventory_txns (id);
+
+-- 3. Frames, with what posting will do to each --------------------------------------
+create or replace view stock_count_frames with (security_invoker = true) as
+select l.stock_count_id,
+       u.id          as product_unit_id,
+       u.product_id,
+       u.barcode,
+       u.status,
+       u.created_at,
+       s.product_unit_id is not null as seen,
+       s.seen_at,
+       case
+         when s.product_unit_id is not null and u.status = 'in_stock' then 'found'
+         when s.product_unit_id is not null and u.status = 'retired' then 'back_in_stock'
+         when s.product_unit_id is not null then 'check'
+         when u.created_at > c.started_at then 'new'
+         else 'missing'
+       end as outcome
+  from stock_count_lines l
+  join stock_counts c on c.id = l.stock_count_id
+  join products p on p.id = l.product_id and p.is_serialized
+  join product_units u on u.product_id = l.product_id
+  left join stock_count_units s on s.stock_count_id = l.stock_count_id and s.product_unit_id = u.id
+ where u.status = 'in_stock' or s.product_unit_id is not null;
+comment on view stock_count_frames is 'The frames a stock count is looking for, whether each was seen, and what posting does (0132)';
+revoke all on stock_count_frames from anon, authenticated;
+grant select on stock_count_frames to authenticated;
+
+-- 4. Expected and review ----------------------------------------------------------------
+-- What was on hand of a product (counted by quantity) at a moment: on hand now
+-- less every movement after it. Runs with the reader's rights.
+create or replace function stock_on_hand_at(p_product_id uuid, p_at timestamptz)
+returns numeric
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(sum(t.qty), 0) - coalesce(sum(t.qty) filter (where t.created_at > p_at), 0)
+    from inventory_txns t
+   where t.product_id = p_product_id;
+$$;
+revoke all on function stock_on_hand_at(uuid, timestamptz) from public, anon;
+grant execute on function stock_on_hand_at(uuid, timestamptz) to authenticated;
+
+-- Every line of a count. For an open count, expected is worked out now; for a
+-- posted one it's what posting found. A racquet's counted number is its frames
+-- seen (in stock or retired) and expected its frames in stock when the count
+-- began; posting keeps both on the line. Runs with the
+-- reader's rights.
+create or replace function stock_count_review(p_count_id uuid)
+returns table (
+  line_id        uuid,
+  product_id     uuid,
+  is_serialized  boolean,
+  in_area        boolean,
+  counted_qty    numeric,
+  counted_at     timestamptz,
+  expected_qty   numeric,
+  variance       numeric,
+  unit_cost      numeric,
+  variance_value numeric,
+  reason         text
+)
+language sql
+stable
+security invoker
+set search_path = public, pg_temp
+as $$
+  with lines as (
+    select l.*, p.is_serialized, p.cost, c.status as count_status, c.started_at
+      from stock_count_lines l
+      join stock_counts c on c.id = l.stock_count_id
+      join products p on p.id = l.product_id
+     where l.stock_count_id = p_count_id
+  ),
+  figures as (
+    select l.*,
+           case
+             when l.count_status = 'posted' or not l.is_serialized then l.counted_qty
+             else (select count(*) from stock_count_frames f
+                    where f.stock_count_id = l.stock_count_id and f.product_id = l.product_id
+                      and f.outcome in ('found', 'back_in_stock'))::numeric
+           end as counted,
+           case
+             when l.count_status = 'posted' then l.expected_qty
+             when l.is_serialized then (select count(*) from stock_count_frames f
+                                         where f.stock_count_id = l.stock_count_id and f.product_id = l.product_id
+                                           and f.outcome in ('found', 'missing'))::numeric
+             when l.counted_at is null then null
+             else stock_on_hand_at(l.product_id, l.counted_at)
+           end as expected,
+           case when l.count_status = 'posted' then l.unit_cost else l.cost end as cost_each
+      from lines l
+  )
+  select f.id, f.product_id, f.is_serialized, f.in_area,
+         f.counted, f.counted_at, f.expected,
+         f.counted - f.expected,
+         f.cost_each,
+         round((f.counted - f.expected) * coalesce(f.cost_each, 0), 2),
+         f.reason
+    from figures f;
+$$;
+revoke all on function stock_count_review(uuid) from public, anon;
+grant execute on function stock_count_review(uuid) to authenticated;
+
+-- 5. Posting and cancelling --------------------------------------------------------------
+-- Internal: only admins post or cancel a count; it's locked FOR UPDATE and must be open.
+create or replace function lock_stock_count_for_admin(p_count_id uuid)
+returns stock_counts
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_count stock_counts%rowtype;
+begin
+  perform require_staff();
+  if auth.uid() is not null and not is_admin() then
+    raise exception 'Only an admin can post or cancel a stock count' using errcode = '42501';
+  end if;
+  select * into v_count from stock_counts where id = p_count_id for update;
+  if not found then
+    raise exception 'Stock count not found' using errcode = 'P0002';
+  end if;
+  if v_count.status <> 'open' then
+    raise exception 'SC-% is already %', v_count.number, v_count.status using errcode = '22023';
+  end if;
+  return v_count;
+end;
+$$;
+revoke all on function lock_stock_count_for_admin(uuid) from public, anon, authenticated;
+
+-- p_reasons: {"<product_id>": "reason", …}, every one optional.
+-- Returns {"adjusted": n, "units_up": +total, "units_down": -total,
+--          "frames_retired": n, "frames_back": n}.
+create or replace function post_stock_count(
+  p_count_id         uuid,
+  p_zero_product_ids uuid[],
+  p_reasons          jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count      stock_counts%rowtype;
+  v_label      text;
+  v_reasons    jsonb := coalesce(p_reasons, '{}'::jsonb);
+  v_key        text;
+  v_value      jsonb;
+  v_line       record;
+  v_reason     text;
+  v_note       text;
+  v_expected   numeric;
+  v_variance   numeric;
+  v_txn        uuid;
+  v_adjusted   integer := 0;
+  v_up         numeric := 0;
+  v_down       numeric := 0;
+  v_retired    integer := 0;
+  v_back       integer := 0;
+  v_rows       integer;
+  v_counted    numeric;
+begin
+  v_count := lock_stock_count_for_admin(p_count_id);
+  v_label := 'SC-' || v_count.number;
+
+  -- Reasons: an object of product id → text, at most 200 characters each.
+  if jsonb_typeof(v_reasons) is distinct from 'object' then
+    raise exception 'Reasons must be given per product' using errcode = '22023';
+  end if;
+  for v_key, v_value in select key, value from jsonb_each(v_reasons) loop
+    if jsonb_typeof(v_value) not in ('string', 'null') then
+      raise exception 'A reason must be text' using errcode = '22023';
+    end if;
+    if char_length(coalesce(v_value #>> '{}', '')) > 200 then
+      raise exception 'Keep each reason to 200 characters' using errcode = '22023';
+    end if;
+    if not exists (select 1 from stock_count_lines l where l.stock_count_id = v_count.id and l.product_id::text = v_key) then
+      raise exception 'A reason was given for a product that isn''t in %', v_label using errcode = '22023';
+    end if;
+  end loop;
+
+  -- Products to count as 0: uncounted lines of this count, by quantity.
+  if exists (select 1 from unnest(coalesce(p_zero_product_ids, '{}')) z(id)
+              where not exists (select 1 from stock_count_lines l join products p on p.id = l.product_id
+                                 where l.stock_count_id = v_count.id and l.product_id = z.id
+                                   and l.counted_qty is null and not p.is_serialized)) then
+    raise exception 'Only products in % that haven''t been counted can be counted as 0', v_label using errcode = '22023';
+  end if;
+  update stock_count_lines
+     set counted_qty = 0, counted_at = now(), counted_by = auth.uid()
+   where stock_count_id = v_count.id and product_id = any(coalesce(p_zero_product_ids, '{}'));
+
+  -- Lock the count's products in id order, without holding up sales.
+  perform 1 from products p
+   where p.id in (select l.product_id from stock_count_lines l where l.stock_count_id = v_count.id)
+   order by p.id
+   for no key update;
+
+  -- Products counted by quantity.
+  for v_line in
+    select l.id, l.product_id, l.counted_qty, l.counted_at, p.cost
+      from stock_count_lines l join products p on p.id = l.product_id
+     where l.stock_count_id = v_count.id and not p.is_serialized and l.counted_qty is not null
+     order by l.product_id
+  loop
+    v_reason := nullif(btrim(coalesce(v_reasons ->> v_line.product_id::text, '')), '');
+    v_expected := stock_on_hand_at(v_line.product_id, v_line.counted_at);
+    v_variance := v_line.counted_qty - v_expected;
+    v_txn := null;
+    if v_variance <> 0 then
+      v_note := 'Stock count ' || v_label || coalesce(': ' || v_reason, '');
+      insert into inventory_txns (txn_type, product_id, qty, note, stock_count_id)
+      values ('adjust', v_line.product_id, v_variance, v_note, v_count.id)
+      returning id into v_txn;
+      v_adjusted := v_adjusted + 1;
+      if v_variance > 0 then v_up := v_up + v_variance; else v_down := v_down + v_variance; end if;
+    end if;
+    update stock_count_lines
+       set expected_qty = v_expected, unit_cost = v_line.cost, inventory_txn_id = v_txn, reason = v_reason
+     where id = v_line.id;
+  end loop;
+
+  -- Racquets, frame by frame. Each product's frames get its reason.
+  perform set_config('acestock.unit_stock_count_id', v_count.id::text, true);
+  for v_line in
+    select l.id, l.product_id, p.cost
+      from stock_count_lines l join products p on p.id = l.product_id
+     where l.stock_count_id = v_count.id and p.is_serialized
+     order by l.product_id
+  loop
+    v_reason := nullif(btrim(coalesce(v_reasons ->> v_line.product_id::text, '')), '');
+    select count(*) filter (where f.outcome in ('found', 'missing')),
+           count(*) filter (where f.outcome in ('found', 'back_in_stock'))
+      into v_expected, v_counted
+      from stock_count_frames f where f.stock_count_id = v_count.id and f.product_id = v_line.product_id;
+
+    perform set_config('acestock.unit_status_reason', 'Not found in stock count ' || v_label || coalesce(': ' || v_reason, ''), true);
+    update product_units u
+       set status = 'retired', updated_at = now()
+     where u.product_id = v_line.product_id
+       and u.status = 'in_stock'
+       and u.created_at <= v_count.started_at
+       and not exists (select 1 from stock_count_units s where s.stock_count_id = v_count.id and s.product_unit_id = u.id);
+    get diagnostics v_rows = row_count;
+    v_retired := v_retired + v_rows;
+    v_down := v_down - v_rows;
+    v_variance := -v_rows;
+
+    perform set_config('acestock.unit_status_reason', 'Found in stock count ' || v_label || coalesce(': ' || v_reason, ''), true);
+    update product_units u
+       set status = 'in_stock', updated_at = now()
+     where u.product_id = v_line.product_id
+       and u.status = 'retired'
+       and exists (select 1 from stock_count_units s where s.stock_count_id = v_count.id and s.product_unit_id = u.id);
+    get diagnostics v_rows = row_count;
+    v_back := v_back + v_rows;
+    v_up := v_up + v_rows;
+    v_variance := v_variance + v_rows;
+    if v_variance <> 0 then v_adjusted := v_adjusted + 1; end if;
+
+    update stock_count_lines
+       set expected_qty = v_expected, counted_qty = v_counted, counted_at = coalesce(counted_at, now()),
+           unit_cost = v_line.cost, reason = v_reason
+     where id = v_line.id;
+  end loop;
+  perform set_config('acestock.unit_status_reason', '', true);
+  perform set_config('acestock.unit_stock_count_id', '', true);
+
+  update stock_counts set status = 'posted', posted_at = now(), posted_by = auth.uid() where id = v_count.id;
+
+  return jsonb_build_object('adjusted', v_adjusted, 'units_up', v_up, 'units_down', v_down,
+                            'frames_retired', v_retired, 'frames_back', v_back);
+end;
+$$;
+revoke all on function post_stock_count(uuid, uuid[], jsonb) from public, anon;
+grant execute on function post_stock_count(uuid, uuid[], jsonb) to authenticated;
+
+create or replace function cancel_stock_count(p_count_id uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count stock_counts%rowtype;
+begin
+  v_count := lock_stock_count_for_admin(p_count_id);
+  update stock_counts set status = 'cancelled', cancelled_at = now(), cancelled_by = auth.uid() where id = v_count.id;
+  return 'cancelled';
+end;
+$$;
+revoke all on function cancel_stock_count(uuid) from public, anon;
+grant execute on function cancel_stock_count(uuid) to authenticated;
+
+-- >>> supabase/migrations/0133_stock_count_review_fixes.sql
+-- =============================================================================
+-- 0133_stock_count_review_fixes.sql — stock count fixes from code review
+--                                     (AceStock, Phase 4D)
+--
+-- 1. Frames posting retires (stock_count_frames, post_stock_count):
+--    - A racquet model's unseen frames are retired only when the model is in
+--      the count's area and at least one of its frames was seen. Otherwise
+--      they're 'uncounted' and left alone, like an uncounted product, unless
+--      the admin counts the model as 0.
+--    - A frame that came back into stock after the count began (a refund, a
+--      demo return, a status reset) is 'new', like one received since.
+--    - A frame on a held ticket is 'held' and left alone.
+--    - A retired frame that's seen goes back in stock only when a stock count
+--      retired it; one retired for any other reason (damaged, say) is 'check'.
+--    - A posted count still lists the frames it retired.
+-- 2. Blind counting: what a count expects is for admins until it's posted.
+--    stock_count_review refuses staff on an open count, stock_on_hand_at is
+--    no longer callable directly, and staff see only frames they've seen (and
+--    frames without a barcode, which they tick by hand).
+-- 3. stock_count_review also says when a product moved (sold, received…)
+--    between its first and last scan (moved_during_count), so its expected
+--    number may be off; and gives what an uncounted product shows now.
+-- 4. post_stock_count:
+--    - no longer locks the count's products, and sales lock products "for no
+--      key update" (section 6), so a sale never waits for a
+--      post, even with oversell blocking on;
+--    - names the product when a ticked "count as 0" product was counted
+--      since, or a reason is given for one that isn't counted;
+--    - accepts reason keys in any case, ignores nulls in the zero list;
+--    - counts a racquet with frames both retired and put back as adjusted.
+-- 5. Scanning into a posted or cancelled count is refused with errcode 55000
+--    (was 22023) so a register can tell and reload.
+-- Re-runnable.
+-- =============================================================================
+
+-- When a line was last counted (its first is counted_at).
+alter table stock_count_lines add column if not exists last_counted_at timestamptz;
+update stock_count_lines set last_counted_at = counted_at where last_counted_at is null and counted_at is not null;
+
+-- 5. A closed count refuses scans with its own errcode ----------------------------
+create or replace function lock_open_stock_count(p_count_id uuid)
+returns stock_counts
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_count stock_counts%rowtype;
+begin
+  select * into v_count from stock_counts where id = p_count_id for share;
+  if not found then
+    raise exception 'Stock count not found' using errcode = 'P0002';
+  end if;
+  if v_count.status <> 'open' then
+    raise exception 'SC-% is %; nothing more can be counted in it', v_count.number, v_count.status
+      using errcode = '55000';
+  end if;
+  return v_count;
+end;
+$$;
+revoke all on function lock_open_stock_count(uuid) from public, anon, authenticated;
+
+-- Scans and typed numbers keep last_counted_at (as in 0131 otherwise).
+create or replace function count_stock_scan(p_count_id uuid, p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count   stock_counts%rowtype;
+  v_match   record;
+  v_line_id uuid;
+  v_line    stock_count_lines%rowtype;
+  v_label   text;
+  v_seen    boolean;
+  v_code    text := btrim(coalesce(p_code, ''));
+begin
+  perform require_staff();
+  v_count := lock_open_stock_count(p_count_id);
+
+  if v_code = '' then
+    raise exception 'Scan or type a barcode' using errcode = '22023';
+  end if;
+  select * into v_match from resolve_barcode(v_code) limit 1;
+  v_label := trim(coalesce(v_match.brand || ' ', '') || coalesce(v_match.name, ''));
+
+  case v_match.kind
+    when 'product' then
+      if v_match.is_serialized then
+        raise exception '% is counted by frame; scan each frame''s own label', v_label using errcode = '22023';
+      end if;
+      v_line_id := ensure_stock_count_line(v_count, v_match.id);
+      update stock_count_lines
+         set counted_qty = coalesce(counted_qty, 0) + 1,
+             counted_at = coalesce(counted_at, now()),
+             last_counted_at = now(),
+             counted_by = auth.uid()
+       where id = v_line_id
+       returning * into v_line;
+      return jsonb_build_object('kind', 'product', 'product_id', v_match.id, 'label', v_label,
+                                'counted_qty', v_line.counted_qty, 'in_area', v_line.in_area);
+    when 'unit' then
+      v_line_id := ensure_stock_count_line(v_count, v_match.product_id);
+      insert into stock_count_units (stock_count_id, product_unit_id) values (v_count.id, v_match.id)
+      on conflict do nothing;
+      v_seen := not found;
+      select * into v_line from stock_count_lines where id = v_line_id;
+      return jsonb_build_object('kind', 'unit', 'unit_id', v_match.id, 'product_id', v_match.product_id,
+                                'label', v_label, 'barcode', v_match.code, 'unit_status', v_match.unit_status,
+                                'already_seen', v_seen, 'in_area', v_line.in_area);
+    when 'racket' then
+      raise exception '% is a customer''s racquet tag, not stock', v_code using errcode = '22023';
+    when 'gift_card' then
+      raise exception '% is a gift card, not stock', v_code using errcode = '22023';
+    when 'job' then
+      raise exception '% is a string job tag, not stock', v_code using errcode = '22023';
+    else
+      raise exception 'No product or frame has the barcode %', v_code using errcode = '22023';
+  end case;
+end;
+$$;
+revoke all on function count_stock_scan(uuid, text) from public, anon;
+grant execute on function count_stock_scan(uuid, text) to authenticated;
+
+create or replace function set_stock_count_qty(p_count_id uuid, p_product_id uuid, p_qty numeric)
+returns numeric
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count   stock_counts%rowtype;
+  v_product products%rowtype;
+  v_line_id uuid;
+begin
+  perform require_staff();
+  v_count := lock_open_stock_count(p_count_id);
+
+  select * into v_product from products where id = p_product_id;
+  if not found then
+    raise exception 'Unknown product' using errcode = '22023';
+  end if;
+  if v_product.is_serialized then
+    raise exception '% is counted by frame; scan each frame''s own label',
+      trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+  end if;
+  if p_qty is not null then
+    perform require_half_units(p_qty, 'Quantity');
+    if p_qty < 0 then
+      raise exception 'A count can''t be below 0' using errcode = '22023';
+    end if;
+    if p_qty > 99999 then
+      raise exception 'A count can be at most 99999' using errcode = '22023';
+    end if;
+  end if;
+
+  v_line_id := ensure_stock_count_line(v_count, p_product_id);
+  update stock_count_lines
+     set counted_qty = p_qty,
+         counted_at = case when p_qty is null then null else now() end,
+         last_counted_at = case when p_qty is null then null else now() end,
+         counted_by = case when p_qty is null then null else auth.uid() end
+   where id = v_line_id;
+  return p_qty;
+end;
+$$;
+revoke all on function set_stock_count_qty(uuid, uuid, numeric) from public, anon;
+grant execute on function set_stock_count_qty(uuid, uuid, numeric) to authenticated;
+
+-- 1 and 2. Frames, with what posting does to each --------------------------------------
+-- Outcomes on an open count:
+--   found          seen, in stock
+--   back_in_stock  seen, retired by an earlier stock count: goes back in stock
+--   check          seen, but sold, a demo, on loan or retired for another reason
+--   new            in stock since the count began (received, refunded, returned)
+--   held           on a held ticket
+--   uncounted      the model wasn't counted (no frame of it seen) or is outside
+--                  the count's area: left alone
+--   missing        in stock, not seen: retired when posted
+-- On a posted or cancelled count: the frames seen (found, or check when not in
+-- stock) and the frames the count retired (missing).
+-- Staff see only the frames they've seen, and frames without a barcode, until
+-- the count is posted.
+create or replace view stock_count_frames with (security_invoker = true) as
+select l.stock_count_id,
+       u.id          as product_unit_id,
+       u.product_id,
+       u.barcode,
+       u.status,
+       u.created_at,
+       s.product_unit_id is not null as seen,
+       s.seen_at,
+       case
+         when c.status <> 'open' then
+           case
+             when s.product_unit_id is not null and u.status = 'in_stock' then 'found'
+             when s.product_unit_id is not null then 'check'
+             else 'missing'
+           end
+         when s.product_unit_id is not null and u.status = 'in_stock' then 'found'
+         when s.product_unit_id is not null and u.status = 'retired'
+              and (select h.stock_count_id from unit_status_changes h
+                    where h.product_unit_id = u.id and h.to_status = 'retired'
+                    order by h.changed_at desc limit 1) is not null then 'back_in_stock'
+         when s.product_unit_id is not null then 'check'
+         when u.created_at > c.started_at
+              or exists (select 1 from unit_status_changes h
+                          where h.product_unit_id = u.id and h.to_status = 'in_stock'
+                            and h.changed_at > c.started_at) then 'new'
+         when exists (select 1 from held_tickets t cross join lateral jsonb_array_elements(t.ticket -> 'lines') x
+                       where t.expires_at > now() and x ->> 'productUnitId' = u.id::text) then 'held'
+         when not l.in_area
+              or not exists (select 1 from stock_count_units s2 join product_units u2 on u2.id = s2.product_unit_id
+                              where s2.stock_count_id = l.stock_count_id and u2.product_id = l.product_id) then 'uncounted'
+         else 'missing'
+       end as outcome
+  from stock_count_lines l
+  join stock_counts c on c.id = l.stock_count_id
+  join products p on p.id = l.product_id and p.is_serialized
+  join product_units u on u.product_id = l.product_id
+  left join stock_count_units s on s.stock_count_id = l.stock_count_id and s.product_unit_id = u.id
+ where ((c.status = 'open' and u.status = 'in_stock')
+        or s.product_unit_id is not null
+        or (c.status = 'posted' and exists (select 1 from unit_status_changes h
+                                             where h.product_unit_id = u.id and h.stock_count_id = c.id
+                                               and h.to_status = 'retired')))
+   and (c.status <> 'open' or s.product_unit_id is not null or u.barcode is null
+        or auth.uid() is null or is_admin());
+comment on view stock_count_frames is 'The frames a stock count is looking for, whether each was seen, and what posting does (0133)';
+revoke all on stock_count_frames from anon, authenticated;
+grant select on stock_count_frames to authenticated;
+
+-- 2. Only the review (for admins) and posting work out what was on hand.
+revoke execute on function stock_on_hand_at(uuid, timestamptz) from authenticated;
+
+-- 2 and 3. Review ---------------------------------------------------------------------------
+drop function if exists stock_count_review(uuid);
+-- Every line of a count. For an open count, expected is worked out now (for an
+-- uncounted product: what it shows now); for a posted one it's what posting
+-- found. A racquet's counted number is its frames seen (in stock, or retired by
+-- a count) and expected its frames in stock when the count began; a racquet
+-- with no frame seen is uncounted. Admins only while the count is open.
+create or replace function stock_count_review(p_count_id uuid)
+returns table (
+  line_id            uuid,
+  product_id         uuid,
+  is_serialized      boolean,
+  in_area            boolean,
+  counted_qty        numeric,
+  counted_at         timestamptz,
+  expected_qty       numeric,
+  variance           numeric,
+  unit_cost          numeric,
+  variance_value     numeric,
+  reason             text,
+  moved_during_count boolean
+)
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_status text;
+begin
+  perform require_staff();
+  select c.status into v_status from stock_counts c where c.id = p_count_id;
+  if not found then
+    raise exception 'Stock count not found' using errcode = 'P0002';
+  end if;
+  if v_status = 'open' and auth.uid() is not null and not is_admin() then
+    raise exception 'Only an admin can see what a count expects while it''s open' using errcode = '42501';
+  end if;
+
+  return query
+  with lines as (
+    select l.*, p.is_serialized as serialized, p.cost
+      from stock_count_lines l
+      join products p on p.id = l.product_id
+     where l.stock_count_id = p_count_id
+  ),
+  frames as (
+    select f.product_id,
+           count(*) filter (where f.seen) as seen_n,
+           count(*) filter (where f.outcome in ('found', 'back_in_stock')) as counted_n,
+           count(*) filter (where f.outcome in ('found', 'missing')) as expected_n,
+           count(*) filter (where f.outcome = 'uncounted') as uncounted_n
+      from stock_count_frames f
+     where f.stock_count_id = p_count_id
+     group by f.product_id
+  ),
+  figures as (
+    select l.id, l.product_id, l.serialized, l.in_area, l.counted_at, l.reason,
+           case
+             when v_status = 'posted' or not l.serialized then l.counted_qty
+             when coalesce(fr.seen_n, 0) = 0 then null
+             else fr.counted_n::numeric
+           end as counted,
+           case
+             when v_status = 'posted' then l.expected_qty
+             when l.serialized and coalesce(fr.seen_n, 0) = 0 then coalesce(fr.uncounted_n, 0)::numeric
+             when l.serialized then fr.expected_n::numeric
+             else stock_on_hand_at(l.product_id, coalesce(l.counted_at, now()))
+           end as expected,
+           case when v_status = 'posted' then l.unit_cost else l.cost end as cost_each,
+           (not l.serialized and l.counted_at is not null and l.last_counted_at > l.counted_at
+            and exists (select 1 from inventory_txns t
+                         where t.product_id = l.product_id and t.stock_count_id is null
+                           and t.created_at > l.counted_at and t.created_at <= l.last_counted_at)) as moved
+      from lines l
+      left join frames fr on fr.product_id = l.product_id
+  )
+  select f.id, f.product_id, f.serialized, f.in_area,
+         f.counted, f.counted_at, f.expected,
+         f.counted - f.expected,
+         f.cost_each,
+         round((f.counted - f.expected) * coalesce(f.cost_each, 0), 2),
+         f.reason,
+         f.moved
+    from figures f;
+end;
+$$;
+revoke all on function stock_count_review(uuid) from public, anon;
+grant execute on function stock_count_review(uuid) to authenticated;
+
+-- 1 and 4. Posting ---------------------------------------------------------------------------
+-- p_zero_product_ids: uncounted products (or racquet models with no frame seen)
+-- to count as 0. p_reasons: {"<product_id>": "reason", …}, every one optional.
+-- Returns {"adjusted": n, "units_up": +total, "units_down": -total,
+--          "frames_retired": n, "frames_back": n}.
+create or replace function post_stock_count(
+  p_count_id         uuid,
+  p_zero_product_ids uuid[],
+  p_reasons          jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_count      stock_counts%rowtype;
+  v_label      text;
+  v_reasons    jsonb := '{}'::jsonb;
+  v_zero       uuid[];
+  v_key        text;
+  v_value      jsonb;
+  v_product    uuid;
+  v_names      text;
+  v_line       record;
+  v_reason     text;
+  v_note       text;
+  v_expected   numeric;
+  v_counted    numeric;
+  v_variance   numeric;
+  v_txn        uuid;
+  v_retire     uuid[];
+  v_back       uuid[];
+  v_adjusted   integer := 0;
+  v_up         numeric := 0;
+  v_down       numeric := 0;
+  v_retired_n  integer := 0;
+  v_back_n     integer := 0;
+  v_rows       integer;
+begin
+  v_count := lock_stock_count_for_admin(p_count_id);
+  v_label := 'SC-' || v_count.number;
+
+  -- Reasons: an object of product id → text, at most 200 characters each.
+  if jsonb_typeof(coalesce(p_reasons, '{}'::jsonb)) is distinct from 'object' then
+    raise exception 'Reasons must be given per product' using errcode = '22023';
+  end if;
+  for v_key, v_value in select key, value from jsonb_each(coalesce(p_reasons, '{}'::jsonb)) loop
+    if jsonb_typeof(v_value) not in ('string', 'null') then
+      raise exception 'A reason must be text' using errcode = '22023';
+    end if;
+    if char_length(coalesce(v_value #>> '{}', '')) > 200 then
+      raise exception 'Keep each reason to 200 characters' using errcode = '22023';
+    end if;
+    begin
+      v_product := v_key::uuid;
+    exception when invalid_text_representation then
+      raise exception 'A reason was given for a product that isn''t in %', v_label using errcode = '22023';
+    end;
+    if not exists (select 1 from stock_count_lines l where l.stock_count_id = v_count.id and l.product_id = v_product) then
+      raise exception 'A reason was given for a product that isn''t in %', v_label using errcode = '22023';
+    end if;
+    v_reasons := v_reasons || jsonb_build_object(v_product::text, v_value);
+  end loop;
+
+  -- Products to count as 0: lines of this count not counted yet (for a racquet,
+  -- no frame seen). Named when one was counted since the review was loaded.
+  select coalesce(array_agg(distinct z), '{}') into v_zero
+    from unnest(coalesce(p_zero_product_ids, '{}')) z where z is not null;
+  if exists (select 1 from unnest(v_zero) z
+              where not exists (select 1 from stock_count_lines l where l.stock_count_id = v_count.id and l.product_id = z)) then
+    raise exception 'Only products in % can be counted as 0', v_label using errcode = '22023';
+  end if;
+  select string_agg(trim(coalesce(p.brand || ' ', '') || p.name), ', ' order by p.name) into v_names
+    from stock_count_lines l join products p on p.id = l.product_id
+   where l.stock_count_id = v_count.id and l.product_id = any(v_zero)
+     and (case when p.is_serialized
+               then exists (select 1 from stock_count_units s join product_units u on u.id = s.product_unit_id
+                             where s.stock_count_id = v_count.id and u.product_id = p.id)
+               else l.counted_qty is not null end);
+  if v_names is not null then
+    raise exception '% has been counted since, so it can''t be counted as 0. Refresh the review.', v_names
+      using errcode = '22023';
+  end if;
+  update stock_count_lines l
+     set counted_qty = 0, counted_at = now(), last_counted_at = now(), counted_by = auth.uid()
+    from products p
+   where p.id = l.product_id and not p.is_serialized
+     and l.stock_count_id = v_count.id and l.product_id = any(v_zero);
+
+  -- A reason for a product that isn't counted (and isn't counted as 0) would be lost.
+  select string_agg(trim(coalesce(p.brand || ' ', '') || p.name), ', ' order by p.name) into v_names
+    from stock_count_lines l join products p on p.id = l.product_id
+   where l.stock_count_id = v_count.id
+     and nullif(btrim(coalesce(v_reasons ->> l.product_id::text, '')), '') is not null
+     and not (l.product_id = any(v_zero))
+     and (case when p.is_serialized
+               then not exists (select 1 from stock_count_units s join product_units u on u.id = s.product_unit_id
+                                 where s.stock_count_id = v_count.id and u.product_id = p.id)
+               else l.counted_qty is null end);
+  if v_names is not null then
+    raise exception '% isn''t counted any more, so its reason can''t be kept. Refresh the review.', v_names
+      using errcode = '22023';
+  end if;
+
+  -- Products counted by quantity. Each difference is a delta against what was
+  -- on hand when the line was counted, so sales during the post don't matter
+  -- and aren't held up.
+  for v_line in
+    select l.id, l.product_id, l.counted_qty, l.counted_at, p.cost
+      from stock_count_lines l join products p on p.id = l.product_id
+     where l.stock_count_id = v_count.id and not p.is_serialized and l.counted_qty is not null
+     order by l.product_id
+  loop
+    v_reason := nullif(btrim(coalesce(v_reasons ->> v_line.product_id::text, '')), '');
+    v_expected := stock_on_hand_at(v_line.product_id, v_line.counted_at);
+    v_variance := v_line.counted_qty - v_expected;
+    v_txn := null;
+    if v_variance <> 0 then
+      v_note := 'Stock count ' || v_label || coalesce(': ' || v_reason, '');
+      insert into inventory_txns (txn_type, product_id, qty, note, stock_count_id)
+      values ('adjust', v_line.product_id, v_variance, v_note, v_count.id)
+      returning id into v_txn;
+      v_adjusted := v_adjusted + 1;
+      if v_variance > 0 then v_up := v_up + v_variance; else v_down := v_down + v_variance; end if;
+    end if;
+    update stock_count_lines
+       set expected_qty = v_expected, unit_cost = v_line.cost, inventory_txn_id = v_txn, reason = v_reason
+     where id = v_line.id;
+  end loop;
+
+  -- Racquets, frame by frame. Each product's frames get its reason.
+  perform set_config('acestock.unit_stock_count_id', v_count.id::text, true);
+  for v_line in
+    select l.id, l.product_id, p.cost, l.product_id = any(v_zero) as zeroed
+      from stock_count_lines l join products p on p.id = l.product_id
+     where l.stock_count_id = v_count.id and p.is_serialized
+     order by l.product_id
+  loop
+    v_reason := nullif(btrim(coalesce(v_reasons ->> v_line.product_id::text, '')), '');
+    -- What the frames are before anything changes.
+    select case
+             when v_line.zeroed then 0
+             when count(*) filter (where f.seen) = 0 then null
+             else count(*) filter (where f.outcome in ('found', 'back_in_stock'))
+           end,
+           case
+             when v_line.zeroed or count(*) filter (where f.seen) = 0 then count(*) filter (where f.outcome = 'uncounted')
+             else count(*) filter (where f.outcome in ('found', 'missing'))
+           end,
+           coalesce(array_agg(f.product_unit_id) filter (
+             where f.outcome = 'missing' or (v_line.zeroed and f.outcome = 'uncounted')), '{}'),
+           coalesce(array_agg(f.product_unit_id) filter (where f.outcome = 'back_in_stock'), '{}')
+      into v_counted, v_expected, v_retire, v_back
+      from stock_count_frames f
+     where f.stock_count_id = v_count.id and f.product_id = v_line.product_id;
+
+    perform set_config('acestock.unit_status_reason',
+                       'Not found in stock count ' || v_label || coalesce(': ' || v_reason, ''), true);
+    update product_units set status = 'retired', updated_at = now()
+     where id = any(v_retire) and status = 'in_stock';
+    get diagnostics v_rows = row_count;
+    v_retired_n := v_retired_n + v_rows;
+    v_down := v_down - v_rows;
+    v_variance := v_rows;
+
+    perform set_config('acestock.unit_status_reason',
+                       'Found in stock count ' || v_label || coalesce(': ' || v_reason, ''), true);
+    update product_units set status = 'in_stock', updated_at = now()
+     where id = any(v_back) and status = 'retired';
+    get diagnostics v_rows = row_count;
+    v_back_n := v_back_n + v_rows;
+    v_up := v_up + v_rows;
+    if v_variance + v_rows > 0 then v_adjusted := v_adjusted + 1; end if;
+
+    update stock_count_lines
+       set expected_qty = v_expected, counted_qty = v_counted,
+           counted_at = case when v_counted is null then null else coalesce(counted_at, now()) end,
+           last_counted_at = case when v_counted is null then null else coalesce(last_counted_at, now()) end,
+           counted_by = case when v_counted is null then null else coalesce(counted_by, auth.uid()) end,
+           unit_cost = v_line.cost, reason = v_reason
+     where id = v_line.id;
+  end loop;
+  perform set_config('acestock.unit_status_reason', '', true);
+  perform set_config('acestock.unit_stock_count_id', '', true);
+
+  update stock_counts set status = 'posted', posted_at = now(), posted_by = auth.uid() where id = v_count.id;
+
+  return jsonb_build_object('adjusted', v_adjusted, 'units_up', v_up, 'units_down', v_down,
+                            'frames_retired', v_retired_n, 'frames_back', v_back_n);
+end;
+$$;
+revoke all on function post_stock_count(uuid, uuid[], jsonb) from public, anon;
+grant execute on function post_stock_count(uuid, uuid[], jsonb) to authenticated;
+
+-- 6. Sales, adjustments and string jobs check stock under "for no key update" -----
+-- With oversell blocking on, record_sale (as in 0105), adjust_stock (0049) and
+-- string_job_side (0042) locked the product "for update", which also waits for
+-- the key-share lock any stock movement's insert takes (a count being posted,
+-- a delivery). "for no key update" still makes them wait for each other, so
+-- the oversell check is just as safe, but no longer for those inserts.
+-- Each is its latest version with only that lock changed.
+CREATE OR REPLACE FUNCTION public.record_sale(p_lines jsonb, p_customer_id uuid, p_payments jsonb, p_note text, p_ticket jsonb DEFAULT NULL::jsonb, p_approval_id uuid DEFAULT NULL::uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_sale_id     uuid := gen_random_uuid();
+  v_line        jsonb;
+  v_pay         jsonb;
+  v_product     uuid;
+  v_unit        uuid;
+  v_serialized  boolean;
+  v_job         uuid;
+  v_job_status  text;
+  v_job_paid    uuid;
+  v_gc          uuid;
+  v_qty         integer;
+  v_price       numeric;
+  v_line_total  numeric;
+  v_index       integer;
+  v_totals      jsonb;
+  v_taxed       boolean;
+  v_priced      jsonb;
+  v_list        numeric;
+  v_reason      text;
+  v_subtotal    numeric;
+  v_total       numeric;
+  v_paid        numeric := 0;
+  v_method      text;
+  v_amount      numeric;
+  v_bal         numeric;
+  v_prev        numeric;
+  v_onhand      numeric;
+  v_count       integer;
+  v_rate        numeric;
+  v_block       boolean := false;
+  v_checks      boolean := false;
+  v_check_no    text;
+  v_tax         numeric;
+  v_unit_status text;
+  v_unit_prod   uuid;
+  v_unit_price  numeric;
+  v_line_each   numeric;
+  v_ticket_each numeric;
+  v_line_disc   numeric;
+  v_disc_reason text;
+  v_ticket      numeric := nullif(nullif(p_ticket->>'discount', '')::numeric, 0);
+  v_problem     text;
+  v_approved_by uuid;
+  v_exempt_id   text;
+  v_credit      numeric;
+begin
+  perform require_cents_each(p_lines, 'unit_price', 'Price');
+  perform require_cents_each(p_payments, 'amount', 'Payment amount');
+  if p_lines is null or jsonb_array_length(p_lines) = 0 then
+    raise exception 'A sale needs at least one line';
+  end if;
+  if p_customer_id is not null
+     and not exists (select 1 from customers where id = p_customer_id) then
+    raise exception 'Unknown customer_id %', p_customer_id;
+  end if;
+
+  select block_oversell, accept_checks into v_block, v_checks from settings where id = true;
+
+  -- Lock everything whose balance or state this sale checks, in a fixed order,
+  -- so a concurrent sale waits here and then sees this sale's effects.
+  if v_block then
+    perform 1 from products
+     where id in (select nullif(l->>'product_id', '')::uuid from jsonb_array_elements(p_lines) l)
+     order by id for no key update;
+  end if;
+  perform 1 from product_units
+   where id in (select nullif(l->>'product_unit_id', '')::uuid from jsonb_array_elements(p_lines) l)
+   order by id for update;
+  perform 1 from string_jobs
+   where id in (select nullif(l->>'string_job_id', '')::uuid from jsonb_array_elements(p_lines) l)
+   order by id for update;
+  perform 1 from gift_cards
+   where id in (
+     select nullif(l->>'gift_card_id', '')::uuid from jsonb_array_elements(p_lines) l
+     union
+     select nullif(p->>'gift_card_id', '')::uuid from jsonb_array_elements(coalesce(p_payments, '[]'::jsonb)) p)
+   order by id for update;
+  if p_customer_id is not null and exists (
+       select 1 from jsonb_array_elements(coalesce(p_payments, '[]'::jsonb)) p
+       where p->>'method' = 'store_credit') then
+    perform 1 from customers where id = p_customer_id for update;
+  end if;
+  if p_approval_id is not null then
+    perform 1 from discount_approvals where id = p_approval_id for update;
+  end if;
+  -- Read after the locks above, like everything else this sale checks.
+  v_exempt_id := customer_tax_exempt_id(p_customer_id);
+
+  -- The totals, and which lines are taxed, come from sale_totals: the same
+  -- function quote_sale uses, so the total the register showed before payment
+  -- is the total this sale requires.
+  v_totals   := sale_totals(p_lines, p_ticket, v_exempt_id is not null);
+  v_subtotal := (v_totals->>'subtotal')::numeric;
+  v_tax      := (v_totals->>'tax')::numeric;
+  v_rate     := (v_totals->>'tax_rate')::numeric;
+  v_total    := (v_totals->>'total')::numeric;
+
+  insert into sales (id, customer_id, subtotal, note, ticket_discount, ticket_discount_reason, tax_exempt_id)
+  values (v_sale_id, p_customer_id, 0, nullif(trim(p_note), ''),
+          v_ticket, v_totals->>'ticket_discount_reason', v_exempt_id);
+
+  for v_line, v_index in select value, ordinality - 1 from jsonb_array_elements(p_lines) with ordinality
+  loop
+    v_product := nullif(v_line->>'product_id', '')::uuid;
+    v_unit    := nullif(v_line->>'product_unit_id', '')::uuid;
+    v_job     := nullif(v_line->>'string_job_id', '')::uuid;
+    v_gc      := nullif(v_line->>'gift_card_id', '')::uuid;
+    v_qty     := (v_line->>'qty')::integer;
+    v_price   := (v_line->>'unit_price')::numeric;
+    v_priced  := v_totals->'lines'->v_index;
+    v_taxed   := (v_priced->>'taxable')::boolean;
+    v_list    := (v_priced->>'list_price')::numeric;
+    v_reason  := v_priced->>'price_reason';
+    -- The register sends the list price it showed (0105). If the catalog
+    -- price has moved since, a different price would be saved as a price
+    -- change nobody made: refuse, so the register shows the new price.
+    if (v_line->>'list_price') is not null
+       and (v_line->>'list_price')::numeric is distinct from v_list then
+      raise exception 'A price changed in the catalog while this ticket was open: check the ticket and take payment again'
+        using errcode = 'P0001', hint = 'price_moved';
+    end if;
+    v_unit_price  := (v_priced->>'unit_price')::numeric;
+    v_line_each   := nullif((v_priced->>'line_discount_each')::numeric, 0);
+    v_ticket_each := nullif((v_priced->>'ticket_discount_each')::numeric, 0);
+    v_line_disc   := nullif(nullif(v_line->>'discount', '')::numeric, 0);
+    v_disc_reason := v_priced->>'discount_reason';
+
+    perform require_sale_line(v_line);
+
+    v_line_total := v_qty * v_unit_price;
+
+    if v_product is not null then
+      select is_serialized into v_serialized from products where id = v_product;
+      if v_serialized is null then
+        raise exception 'Unknown product_id % in sale line', v_product;
+      end if;
+
+      if v_serialized then
+        -- Serialized: sell one specific physical unit; no stock ledger txn.
+        if v_unit is null then
+          raise exception 'Product % is serialized; a product_unit_id is required', v_product;
+        end if;
+        if v_qty <> 1 then
+          raise exception 'Serialized items sell one unit per line (qty must be 1)';
+        end if;
+        select status, product_id into v_unit_status, v_unit_prod
+          from product_units where id = v_unit;
+        if v_unit_status is null then raise exception 'Unknown product_unit_id %', v_unit; end if;
+        if v_unit_prod <> v_product then raise exception 'Unit % does not belong to product %', v_unit, v_product; end if;
+        if v_unit_status <> 'in_stock' then raise exception 'Unit % is not in stock (status %)', v_unit, v_unit_status; end if;
+
+        insert into sale_lines (sale_id, product_id, product_unit_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason)
+        values (v_sale_id, v_product, v_unit, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason);
+        update product_units
+           set status = 'sold', sale_id = v_sale_id, customer_id = p_customer_id, updated_at = now()
+         where id = v_unit;
+      else
+        -- Fungible: quantity ledger, optional oversell block.
+        if v_block then
+          select coalesce(sum(qty), 0) into v_onhand from inventory_txns where product_id = v_product;
+          if v_onhand < v_qty then
+            raise exception 'Not enough stock for product % (% on hand, % requested)', v_product, v_onhand, v_qty;
+          end if;
+        end if;
+        insert into sale_lines (sale_id, product_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason)
+        values (v_sale_id, v_product, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason);
+        insert into inventory_txns (txn_type, product_id, qty, sale_id) values ('sell', v_product, -v_qty, v_sale_id);
+      end if;
+
+    elsif v_job is not null then
+      if v_qty <> 1 then
+        raise exception 'A string job is charged once per line (qty must be 1)';
+      end if;
+      select status, paid_sale_id into v_job_status, v_job_paid from string_jobs where id = v_job;
+      if not found then
+        raise exception 'Unknown string_job_id % in sale line', v_job;
+      end if;
+      if v_job_status = 'cancelled' then
+        raise exception 'String job % was cancelled and can''t be charged', v_job;
+      end if;
+      if v_job_paid = v_sale_id then
+        raise exception 'String job % is on this ticket more than once', v_job;
+      end if;
+      if v_job_paid is not null then
+        raise exception 'String job % is already paid (sale %)', v_job, v_job_paid;
+      end if;
+      insert into sale_lines (sale_id, string_job_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason)
+      values (v_sale_id, v_job, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason);
+      -- The job's price becomes what was actually charged (a register discount
+      -- sticks); the line keeps the job's price before the sale as its list price.
+      update string_jobs set paid_sale_id = v_sale_id, price = v_unit_price where id = v_job;
+
+    else
+      if not exists (select 1 from gift_cards where id = v_gc) then
+        raise exception 'Unknown gift_card_id % in sale line', v_gc;
+      end if;
+      select coalesce(sum(amount), 0) into v_prev from gift_card_txns where gift_card_id = v_gc;
+      insert into sale_lines (sale_id, gift_card_id, qty, unit_price, taxable) values (v_sale_id, v_gc, v_qty, v_price, v_taxed);
+      insert into gift_card_txns (gift_card_id, amount, reason, sale_id) values (v_gc, v_line_total, 'load', v_sale_id);
+      if v_prev <= 0 then update gift_cards set customer_id = p_customer_id where id = v_gc; end if;
+    end if;
+  end loop;
+
+  -- Discounts, checked after each line's own rules: anything over the staff
+  -- limit needs an admin (signed in, or their approval, used up by this sale).
+  v_problem := discount_approval_problem(v_totals, p_approval_id);
+  if v_problem is not null then
+    raise exception '%', v_problem;
+  end if;
+  if (v_totals->>'max_discount_percent')::numeric > (v_totals->>'staff_discount_cap')::numeric then
+    if is_admin() then
+      v_approved_by := auth.uid();
+    else
+      select approved_by into v_approved_by from discount_approvals where id = p_approval_id;
+      update discount_approvals set sale_id = v_sale_id where id = p_approval_id;
+    end if;
+    update sales set discount_approved_by = v_approved_by where id = v_sale_id;
+  end if;
+
+  -- In an exchange (record_exchange, 0077) the returned items' credit pays
+  -- first, as an 'exchange' payment; the payments cover the rest.
+  v_credit := nullif(current_setting('acestock.exchange_credit', true), '')::numeric;
+  if v_credit is not null and v_credit > 0 then
+    if v_credit > v_total + 0.005 then
+      raise exception 'The return ($%) is more than the new items ($%): give the difference back on the return',
+        to_char(v_credit, 'FM999999990.00'), to_char(v_total, 'FM999999990.00');
+    end if;
+    insert into sale_payments (sale_id, method, amount) values (v_sale_id, 'exchange', v_credit);
+    v_paid := v_credit;
+  end if;
+
+  if p_payments is not null then
+    for v_pay in select * from jsonb_array_elements(p_payments)
+    loop
+      v_method := v_pay->>'method';
+      v_amount := (v_pay->>'amount')::numeric;
+      v_gc     := nullif(v_pay->>'gift_card_id', '')::uuid;
+
+      if v_amount is null or v_amount <= 0 then raise exception 'Payment amount must be positive'; end if;
+      if v_method not in ('cash', 'credit', 'gift_card', 'store_credit', 'check') then raise exception 'Invalid payment method "%"', v_method; end if;
+
+      if v_method = 'gift_card' then
+        if v_gc is null then raise exception 'Gift card payment needs a gift_card_id'; end if;
+        select coalesce(sum(amount), 0) into v_bal from gift_card_txns where gift_card_id = v_gc;
+        if v_bal < v_amount then raise exception 'Gift card balance % is less than %', v_bal, v_amount; end if;
+        insert into gift_card_txns (gift_card_id, amount, reason, sale_id) values (v_gc, -v_amount, 'redeem', v_sale_id);
+        insert into sale_payments (sale_id, method, amount, gift_card_id) values (v_sale_id, 'gift_card', v_amount, v_gc);
+        select coalesce(sum(amount), 0) into v_bal from gift_card_txns where gift_card_id = v_gc;
+        if v_bal <= 0 then update gift_cards set customer_id = null where id = v_gc; end if;
+      elsif v_method = 'check' then
+        if not coalesce(v_checks, false) then
+          raise exception 'This shop doesn''t take checks: turn them on in Settings first';
+        end if;
+        v_check_no := require_check_number(v_pay->>'check_number');
+        insert into sale_payments (sale_id, method, amount, check_number) values (v_sale_id, 'check', v_amount, v_check_no);
+      elsif v_method = 'store_credit' then
+        if p_customer_id is null then raise exception 'Store credit needs a customer on the sale'; end if;
+        select coalesce(sum(amount), 0) into v_bal from store_credit_txns where customer_id = p_customer_id;
+        if v_bal < v_amount then raise exception 'Store credit balance % is less than %', v_bal, v_amount; end if;
+        insert into store_credit_txns (customer_id, amount, reason, sale_id) values (p_customer_id, -v_amount, 'redeem', v_sale_id);
+        insert into sale_payments (sale_id, method, amount) values (v_sale_id, 'store_credit', v_amount);
+      else
+        insert into sale_payments (sale_id, method, amount) values (v_sale_id, v_method, v_amount);
+      end if;
+
+      v_paid := v_paid + v_amount;
+    end loop;
+  end if;
+
+  if abs(v_paid - v_total) > 0.005 then
+    raise exception 'Payments ($%) must equal the sale total ($%). The total may have changed: go back and check the ticket.',
+      to_char(v_paid, 'FM999999990.00'), to_char(v_total, 'FM999999990.00');
+  end if;
+
+  select count(*) into v_count from sale_payments where sale_id = v_sale_id;
+  update sales
+     set subtotal = v_subtotal,
+         tax = v_tax,
+         tax_rate = v_rate,
+         payment_method = case
+           when v_count = 0 then null
+           when v_count = 1 then (select method from sale_payments where sale_id = v_sale_id limit 1)
+           else 'split'
+         end
+   where id = v_sale_id;
+
+  return v_sale_id;
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.adjust_stock(p_product_id uuid, p_qty numeric, p_note text)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_id         uuid := gen_random_uuid();
+  v_serialized boolean;
+  v_name       text;
+  v_on_hand    numeric;
+begin
+  perform require_half_units(p_qty, 'Quantity');
+  if p_qty is null or p_qty = 0 then
+    raise exception 'Adjustment quantity must be non-zero';
+  end if;
+  -- Lock the product, so a sale of the same item waits (and vice versa).
+  select is_serialized, trim(coalesce(brand || ' ', '') || name) into v_serialized, v_name
+    from products where id = p_product_id
+    for no key update;
+  if not found then
+    raise exception 'Unknown product_id %', p_product_id;
+  end if;
+  if v_serialized then
+    raise exception '% is tracked by unit; its stock is the units in stock, not an adjustable count', v_name;
+  end if;
+
+  if p_qty < 0 and coalesce((select block_oversell from settings where id), false) then
+    select coalesce(sum(qty), 0) into v_on_hand from inventory_txns where product_id = p_product_id;
+    if v_on_hand + p_qty < 0 then
+      raise exception 'Only % of % on hand; this would take it to %',
+        trim_scale(v_on_hand), v_name, trim_scale(v_on_hand + p_qty);
+    end if;
+  end if;
+
+  insert into inventory_txns (id, txn_type, product_id, qty, note)
+  values (v_id, 'adjust', p_product_id, p_qty, nullif(trim(p_note),''));
+  return v_id;
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.string_job_side(p_product_id uuid, p_job_id uuid, p_check_available boolean, p_side text)
+ RETURNS TABLE(brand text, name text, specs jsonb)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_product   products%rowtype;
+  v_category  text;
+  v_label     text;
+  v_missing   text;
+  v_on_hand   numeric;
+  v_committed integer;
+begin
+  perform require_staff();
+
+  select p.* into v_product from products p where p.id = p_product_id for no key update;
+  if not found then
+    raise exception 'Unknown string %', p_product_id;
+  end if;
+  select c.name into v_category from categories c where c.id = v_product.category_id;
+  v_label := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+  if v_category is distinct from 'Strings' then
+    raise exception 'The % (%) isn''t a string', p_side, v_label;
+  end if;
+  if not v_product.is_active then
+    raise exception '% is no longer active, so it can''t be used for a string job', v_label;
+  end if;
+
+  -- Every string attribute (color, gauge, …) must be set on the catalog string.
+  select string_agg(a.name, ', ' order by a.sort_order) into v_missing
+    from attribute_defs a
+    join categories c on c.id = a.category_id and c.name = 'Strings'
+   where coalesce(v_product.attributes->>a.name, '') = '';
+  if v_missing is not null then
+    raise exception '% has no % set in the catalog', v_label, v_missing;
+  end if;
+
+  select coalesce(jsonb_object_agg(a.name, v_product.attributes->a.name), '{}'::jsonb) into specs
+    from attribute_defs a
+    join categories c on c.id = a.category_id and c.name = 'Strings';
+
+  if p_check_available and coalesce((select block_oversell from settings where id), false) then
+    select coalesce(sum(t.qty), 0) into v_on_hand from inventory_txns t where t.product_id = p_product_id;
+    select count(*) into v_committed
+      from string_jobs j
+     where j.status = 'entered'
+       and j.id is distinct from p_job_id
+       and (j.main_product_id = p_product_id or j.cross_product_id = p_product_id);
+    if v_on_hand - v_committed < 1 then
+      raise exception '% (%) has none available', v_label,
+        (select string_agg(value, ' ' order by key) from jsonb_each_text(specs));
+    end if;
+  end if;
+
+  brand := v_product.brand;
+  name  := v_product.name;
+  return next;
+end;
+$function$;
+
+-- >>> supabase/migrations/0134_purchasing_review_3_fixes.sql
+-- =============================================================================
+-- 0134_purchasing_review_3_fixes.sql — fixes from the review of 4C's second
+--                                      round of fixes (AceStock, Phase 4C)
+--
+-- 1. Price history (0130) starts with each product's first price and cost:
+--    a new product records them (source 'created'), and products made before
+--    0130 get a starting row: the old amount of their first change, or what
+--    they are now when they've never changed.
+-- 2. receive_purchase_order (as in 0129) no longer checks a frame's barcode
+--    itself: trg_guard_unique_barcode already refuses it, naming what the
+--    barcode is on (any UPC or EAN form, any kind of tag), where 0129's check
+--    only saw the same text on another frame and said "in use".
+-- 3. report_stringing_summary (as in 0129) walks each line's refunds in
+--    order, so a string-change give-back after a refund can't take back more
+--    strings than the line had.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Price history: the starting price and cost ------------------------------------------
+alter table product_price_changes drop constraint if exists product_price_changes_source_check;
+alter table product_price_changes add constraint product_price_changes_source_check
+  check (source in ('created', 'edit', 'receiving'));
+
+create or replace function log_product_price_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_source text := case when current_setting('acestock.cost_source', true) = 'receiving' then 'receiving' else 'edit' end;
+begin
+  -- A new product: its first price and cost (0134).
+  if tg_op = 'INSERT' then
+    if new.sell_price is not null then
+      insert into product_price_changes (product_id, field, old_value, new_value, source)
+      values (new.id, 'sell_price', null, new.sell_price, 'created');
+    end if;
+    if new.cost is not null then
+      insert into product_price_changes (product_id, field, old_value, new_value, source)
+      values (new.id, 'cost', null, new.cost, 'created');
+    end if;
+    return null;
+  end if;
+  if new.sell_price is distinct from old.sell_price then
+    insert into product_price_changes (product_id, field, old_value, new_value, source)
+    values (new.id, 'sell_price', old.sell_price, new.sell_price, v_source);
+  end if;
+  if new.cost is distinct from old.cost then
+    insert into product_price_changes (product_id, field, old_value, new_value, source)
+    values (new.id, 'cost', old.cost, new.cost, v_source);
+  end if;
+  return null;
+end;
+$$;
+revoke all on function log_product_price_change() from public, anon, authenticated;
+
+drop trigger if exists trg_products_price_history_insert on products;
+create trigger trg_products_price_history_insert after insert on products
+  for each row execute function log_product_price_change();
+
+-- Products made before: their starting amounts, as of when they were made.
+insert into product_price_changes (product_id, field, old_value, new_value, source, changed_by, changed_at)
+select p.id, f.field, null, f.starting, 'created', null, p.created_at
+  from products p
+ cross join lateral (
+   select 'sell_price'::text as field,
+          coalesce((select c.old_value from product_price_changes c
+                     where c.product_id = p.id and c.field = 'sell_price' and c.source <> 'created'
+                     order by c.changed_at, c.id limit 1), p.sell_price) as starting
+   union all
+   select 'cost',
+          case when exists (select 1 from product_price_changes c
+                             where c.product_id = p.id and c.field = 'cost' and c.source <> 'created')
+               then (select c.old_value from product_price_changes c
+                      where c.product_id = p.id and c.field = 'cost' and c.source <> 'created'
+                      order by c.changed_at, c.id limit 1)
+               else p.cost end
+ ) f
+ where f.starting is not null
+   and not exists (select 1 from product_price_changes c
+                    where c.product_id = p.id and c.field = f.field and c.source = 'created');
+
+-- 2. Receiving leaves duplicate barcodes to the guard --------------------------------------
+create or replace function receive_purchase_order(p_po_id uuid, p_lines jsonb, p_note text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_po        purchase_orders%rowtype;
+  v_receipt   uuid;
+  v_el        jsonb;
+  v_line      po_lines%rowtype;
+  v_product   products%rowtype;
+  v_name      text;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_open      numeric;
+  v_code      text;
+  v_codes     text[];
+  v_txn       uuid;
+  v_seen      uuid[] := '{}';
+  v_all_codes text[] := '{}';
+  v_count     integer := 0;
+begin
+  perform require_staff();
+
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status = 'draft' then
+    raise exception 'PO-% is still a draft; an admin marks it sent before it''s received', v_po.number
+      using errcode = '22023';
+  end if;
+  if v_po.status <> 'sent' then
+    raise exception 'PO-% is %; nothing more can be received on it', v_po.number, v_po.status
+      using errcode = '22023';
+  end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+  if char_length(btrim(coalesce(p_note, ''))) > 500 then
+    raise exception 'Keep the note to 500 characters' using errcode = '22023';
+  end if;
+  -- Lock the order's products in one order, so two deliveries at once (on
+  -- different orders for the same products) can't deadlock on their costs
+  -- (0126). "No key update" (0129): a sale's lines only take a key-share lock
+  -- on their products, which this doesn't block, so a sale ringing the same
+  -- products in another order can't deadlock with a delivery.
+  perform 1 from products
+   where id in (select product_id from po_lines where purchase_order_id = v_po.id)
+   order by id
+   for no key update;
+  -- The price and cost history (0130) records these cost changes as receiving.
+  perform set_config('acestock.cost_source', 'receiving', true);
+
+  insert into po_receipts (purchase_order_id, note)
+  values (v_po.id, nullif(btrim(coalesce(p_note, '')), ''))
+  returning id into v_receipt;
+
+  for v_el in select value from jsonb_array_elements(p_lines) loop
+    if jsonb_typeof(v_el) <> 'object' or jsonb_typeof(v_el -> 'po_line_id') is distinct from 'string'
+       or not is_uuid(v_el ->> 'po_line_id') then
+      raise exception 'Each received line needs its order line' using errcode = '22023';
+    end if;
+    select * into v_line from po_lines
+     where id = (v_el ->> 'po_line_id')::uuid and purchase_order_id = v_po.id
+     for update;
+    if not found then
+      raise exception 'That line isn''t on PO-%', v_po.number using errcode = '22023';
+    end if;
+    if v_line.id = any(v_seen) then
+      raise exception 'A line was sent twice; send each line once' using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_line.id;
+    select * into v_product from products where id = v_line.product_id;
+    v_name := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+    -- How many: one per barcode for a racquet, the typed quantity otherwise.
+    if v_product.is_serialized then
+      if jsonb_typeof(v_el -> 'barcodes') is distinct from 'array' then
+        raise exception '% is tracked by unit; scan each frame (or leave its barcode blank)', v_name
+          using errcode = '22023';
+      end if;
+      if exists (select 1 from jsonb_array_elements(v_el -> 'barcodes') e where jsonb_typeof(e) not in ('string', 'null')) then
+        raise exception 'Each barcode for % must be text', v_name using errcode = '22023';
+      end if;
+      select coalesce(array_agg(nullif(btrim(coalesce(value #>> '{}', '')), '') order by ordinality), '{}')
+        into v_codes
+        from jsonb_array_elements(v_el -> 'barcodes') with ordinality;
+      v_qty := cardinality(v_codes);
+      if (select count(*) from unnest(v_codes) c where c is not null)
+         <> (select count(distinct c) from unnest(v_codes) c where c is not null) then
+        raise exception 'The same barcode was scanned twice for %', v_name using errcode = '22023';
+      end if;
+      select c into v_code from unnest(v_codes) c where c = any(v_all_codes) limit 1;
+      if v_code is not null then
+        raise exception 'Barcode % was scanned for two different lines', v_code using errcode = '22023';
+      end if;
+      v_all_codes := v_all_codes || array_remove(v_codes, null);
+    else
+      if v_el ? 'barcodes' then
+        raise exception '% is counted, not tracked by unit; enter a quantity', v_name using errcode = '22023';
+      end if;
+      if jsonb_typeof(v_el -> 'qty') is distinct from 'number' then
+        raise exception 'Enter how many % arrived', v_name using errcode = '22023';
+      end if;
+      v_qty := (v_el ->> 'qty')::numeric;
+      perform require_half_units(v_qty, 'Quantity');
+      if v_qty < 0 then
+        raise exception 'The quantity of % can''t be negative', v_name using errcode = '22023';
+      end if;
+    end if;
+    continue when v_qty = 0;
+
+    v_open := v_line.qty_ordered - v_line.qty_received;
+    if v_qty > v_open then
+      raise exception 'Only % of % % still open on PO-%; an admin can add more to the order first',
+        trim_scale(v_open), v_name, case when v_open = 1 then 'is' else 'are' end, v_po.number
+        using errcode = '22023';
+    end if;
+
+    -- The order's cost, unless another is entered (any staff member, 0127).
+    if jsonb_typeof(v_el -> 'unit_cost') = 'number' then
+      v_cost := (v_el ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'The unit cost of % can''t be negative', v_name using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'The unit cost of % is too large', v_name using errcode = '22023';
+      end if;
+    elsif v_el ? 'unit_cost' and jsonb_typeof(v_el -> 'unit_cost') <> 'null' then
+      raise exception 'The unit cost of % must be a number', v_name using errcode = '22023';
+    else
+      v_cost := v_line.unit_cost;
+    end if;
+
+    if v_product.is_serialized then
+      v_txn := null;
+      foreach v_code in array v_codes loop
+        insert into product_units (product_id, barcode, po_line_id) values (v_product.id, v_code, v_line.id);
+      end loop;
+    else
+      insert into inventory_txns (txn_type, product_id, qty, unit_cost, note)
+      values ('receive', v_product.id, v_qty, v_cost, 'PO-' || v_po.number)
+      returning id into v_txn;
+    end if;
+
+    insert into po_receipt_lines (po_receipt_id, po_line_id, qty, unit_cost, inventory_txn_id)
+    values (v_receipt, v_line.id, v_qty, v_cost, v_txn);
+    update po_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    if v_cost is not null then
+      update products set cost = v_cost where id = v_product.id and cost is distinct from v_cost;
+    end if;
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  -- Everything in: the order is done.
+  if not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_receipt;
+end;
+$$;
+revoke all on function receive_purchase_order(uuid, jsonb, text) from public, anon;
+grant execute on function receive_purchase_order(uuid, jsonb, text) to authenticated;
+
+-- 3. Stringing report: refunds walked in order -------------------------------------------
+create or replace function report_stringing_summary(p_from timestamptz, p_to timestamptz)
+returns table (
+  jobs_entered    integer,
+  rush_entered    integer,
+  jobs_completed  integer,
+  jobs_delivered  integer,
+  jobs_cancelled  integer,
+  jobs_waiting    integer,
+  revenue         numeric,
+  strings_revenue numeric,
+  labor_revenue   numeric,
+  refunds         numeric,
+  net_revenue     numeric
+)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  with charge_lines as (
+    -- Each stringing line sold in any period, with the strings part saved on
+    -- the line when it was rung (0117).
+    select sl.id, s.sold_at, sl.qty * sl.unit_price as amount, coalesce(sl.strings_amount, 0) as strings_part
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where sl.string_job_id is not null
+  ),
+  charges as (
+    select amount, strings_part from charge_lines
+     where sold_at >= p_from and sold_at < p_to
+  ),
+  given_back as (
+    -- Each refund of a stringing line, walked in order per line (0134): a
+    -- string change's give-back is strings, up to the strings still on the
+    -- line; any other refund splits in the proportion of what's still on it.
+    -- So a $48 job of $30 strings + $18 labour, $10 given back and then
+    -- returned for $38, is $20 strings + $18 labour back (0128); returned for
+    -- $38 first, a later $10 give-back is the $6.25 of strings left plus
+    -- $3.75 labour, never more strings than the line had.
+    with recursive in_period as (
+      select distinct rl.sale_line_id
+        from refund_lines rl join refunds r on r.id = rl.refund_id
+       where r.refunded_at >= p_from and r.refunded_at < p_to
+    ),
+    ordered as (
+      select rl.id, rl.sale_line_id, rl.kind, rl.qty * rl.unit_price as amount, r.refunded_at,
+             row_number() over (partition by rl.sale_line_id order by r.refunded_at, r.id, rl.id) as step
+        from refund_lines rl
+        join refunds r on r.id = rl.refund_id
+       where rl.sale_line_id in (select sale_line_id from in_period)
+    ),
+    walk as (
+      select o.sale_line_id, o.step, o.refunded_at, o.amount, s.strings_part,
+             c.strings_part - s.strings_part as strings_left, c.amount - o.amount as amount_left
+        from ordered o
+        join charge_lines c on c.id = o.sale_line_id
+        cross join lateral (select case
+                                     when o.kind = 'string_change' then least(o.amount, greatest(c.strings_part, 0))
+                                     when c.amount <= 0 then 0
+                                     else round(o.amount * greatest(c.strings_part, 0) / c.amount, 2)
+                                   end as strings_part) s
+       where o.step = 1
+      union all
+      select o.sale_line_id, o.step, o.refunded_at, o.amount, s.strings_part,
+             w.strings_left - s.strings_part, w.amount_left - o.amount
+        from walk w
+        join ordered o on o.sale_line_id = w.sale_line_id and o.step = w.step + 1
+        cross join lateral (select case
+                                     when o.kind = 'string_change' then least(o.amount, greatest(w.strings_left, 0))
+                                     when w.amount_left <= 0 then 0
+                                     else round(o.amount * greatest(w.strings_left, 0) / w.amount_left, 2)
+                                   end as strings_part) s
+    )
+    select amount, strings_part from walk
+     where refunded_at >= p_from and refunded_at < p_to
+  ),
+  totals as (
+    select coalesce((select sum(amount) from charges), 0)                                        as rev,
+           coalesce((select sum(strings_part) from charges), 0)
+             - coalesce((select sum(strings_part) from given_back), 0)                           as strings_rev,
+           coalesce((select sum(amount) from given_back), 0)                                     as back
+  )
+  select
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to)::int,
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to and j.is_rush)::int,
+    (select count(*) from string_jobs j where j.completed_at >= p_from and j.completed_at < p_to)::int,
+    (select count(*) from string_jobs j where j.delivered_at >= p_from and j.delivered_at < p_to)::int,
+    (select count(*) from string_jobs j where j.cancelled_at >= p_from and j.cancelled_at < p_to)::int,
+    (select count(*) from string_jobs j where j.status = 'entered')::int,
+    t.rev,
+    t.strings_rev,
+    t.rev - t.back - t.strings_rev,
+    t.back,
+    t.rev - t.back
+  from totals t;
+end;
+$$;
+revoke all on function report_stringing_summary(timestamptz, timestamptz) from public, anon;
+grant execute on function report_stringing_summary(timestamptz, timestamptz) to authenticated;
+
 commit;
