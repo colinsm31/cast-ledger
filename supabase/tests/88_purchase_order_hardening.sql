@@ -114,7 +114,9 @@ select throws_ok(format($$ select receive_purchase_order(%L, jsonb_build_array(j
 -- The vendor can't change once something's in ---------------------------------------------
 select throws_ok($$ select save_purchase_order((select id from po), '00000000-0000-0000-0000-0000000007e2',
                      '[{"product_id":"00000000-0000-0000-0000-0000000000b1","qty":6}]', null) $$,
-                 '22023', null, 'an order with something received keeps its vendor');
+                 '22023', (select format('PO-%s has items received from %s; its vendor can''t change', p.number, v.name)
+                             from purchase_orders p join vendors v on v.id = p.vendor_id where p.id = (select id from po)),
+                 'an order with something received keeps its vendor, and says why');
 
 -- Cut down to what's in: the order closes itself (0126) -------------------------------------
 select lives_ok($$ select save_purchase_order((select id from po), '00000000-0000-0000-0000-0000000007e1',

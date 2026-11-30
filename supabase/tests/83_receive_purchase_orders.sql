@@ -118,7 +118,8 @@ select throws_ok(
 select throws_ok(
   format($$ select receive_purchase_order(%L, jsonb_build_array(jsonb_build_object('po_line_id', %L, 'barcodes', '["RQ-101"]'::jsonb)), null) $$,
          (select id from po), (select id from racquet_line)),
-  '22023', 'Barcode RQ-101 is already in use', 'a barcode already on a unit is refused, by name (0129)');
+  'P0001', 'Barcode RQ-101 is already the barcode of a TestBrand Test Racquet 100 unit',
+  'a barcode already on a unit is refused, saying what it''s on (the barcode guard, 0134)');
 select throws_ok(
   format($$ select receive_purchase_order(%L, jsonb_build_array(jsonb_build_object('po_line_id', %L, 'barcodes', '["012345678905"]'::jsonb)), null) $$,
          (select id from po), (select id from racquet_line)),

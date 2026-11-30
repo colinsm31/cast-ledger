@@ -2,19 +2,32 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(9);
+select plan(11);
+
+-- A product's first price and cost start its history (0134) ---------------------------
+select results_eq(
+  $$ select field, old_value, new_value, source from product_price_changes
+      where product_id = '00000000-0000-0000-0000-0000000000b1' order by field $$,
+  $$ values ('cost'::text, null::numeric, 8.00::numeric, 'created'::text), ('sell_price', null, 20.00, 'created') $$,
+  'a new product records its first price and cost');
+insert into products (id, category_id, name, sell_price) values
+  ('00000000-0000-0000-0000-0000000009a1', '00000000-0000-0000-0000-0000000000d1', 'No Cost Yet', 5);
+select results_eq(
+  $$ select field, new_value from product_price_changes where product_id = '00000000-0000-0000-0000-0000000009a1' $$,
+  $$ values ('sell_price'::text, 5.00::numeric) $$, 'a cost not set yet isn''t recorded');
 
 -- Staff edit a product: each changed field is recorded --------------------------------
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');
 update products set sell_price = 22.00, cost = 7.40 where id = '00000000-0000-0000-0000-0000000000b1';
 select results_eq(
-  $$ select field, old_value, new_value, source, changed_by from product_price_changes order by field $$,
+  $$ select field, old_value, new_value, source, changed_by from product_price_changes where source <> 'created' order by field $$,
   $$ values ('cost'::text, 8.00::numeric, 7.40::numeric, 'edit'::text, '00000000-0000-0000-0000-0000000000a1'::uuid),
             ('sell_price', 20.00, 22.00, 'edit', '00000000-0000-0000-0000-0000000000a1') $$,
   'a price and a cost change, each with the old and new amounts and who made them');
 
 update products set sell_price = 22.00, name = 'Test String 16 Natural' where id = '00000000-0000-0000-0000-0000000000b1';
-select is((select count(*)::int from product_price_changes), 2, 'saving the same price, or other fields, records nothing');
+select is((select count(*)::int from product_price_changes where source <> 'created'), 2,
+          'saving the same price, or other fields, records nothing');
 
 update products set cost = null where id = '00000000-0000-0000-0000-0000000000b1';
 -- (One test transaction shares one timestamp, so the row is found by its old value.)
@@ -39,7 +52,7 @@ select results_eq(
   'a cost changed by receiving says so, with who received it');
 
 -- Reading and writing ---------------------------------------------------------------------
-select is((select count(*)::int from product_price_changes where product_id = '00000000-0000-0000-0000-0000000000b1'), 4,
+select is((select count(*)::int from product_price_changes where product_id = '00000000-0000-0000-0000-0000000000b1'), 6,
           'staff read the history');
 select throws_ok($$ insert into product_price_changes (product_id, field, new_value)
                     values ('00000000-0000-0000-0000-0000000000b1', 'cost', 1) $$, '42501', null,
