@@ -2,7 +2,7 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(28);
+select plan(27);
 
 -- Products in the plain test category, counted by quantity:
 --   e1 5 on hand (cost 4), counted 4 by scanning
@@ -21,8 +21,10 @@ insert into inventory_txns (txn_type, product_id, qty) values
   ('receive', '00000000-0000-0000-0000-0000000009e3', 3), ('receive', '00000000-0000-0000-0000-0000000009e5', 4),
   ('receive', '00000000-0000-0000-0000-0000000009e6', 6);
 
--- Racquet frames: RC-1 in stock and seen, RC-2 in stock and not seen (missing),
--- RC-3 retired and seen (found), RC-4 sold and seen (to check), RC-5 received
+-- Racquet frames of the test racquet, which is outside this count's area (the
+-- count is of strings) but scanned into it: RC-1 in stock and seen, RC-2 in
+-- stock and not seen (left alone: outside the area, 0133),
+-- RC-3 retired (not by a count) and seen (to check, 0133), RC-4 sold and seen (to check), RC-5 received
 -- after the count began and not seen (left alone).
 insert into product_units (product_id, barcode, status) values
   ('00000000-0000-0000-0000-0000000000b2', 'RC-1', 'in_stock'),
@@ -48,26 +50,28 @@ insert into product_units (product_id, barcode, status, created_at)
 values ('00000000-0000-0000-0000-0000000000b2', 'RC-5', 'in_stock', now() + interval '1 minute');
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');
 
--- Review ------------------------------------------------------------------------------
+-- Review (admins only while the count is open, 0133) ------------------------------------
+select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
 select results_eq(
   $$ select product_id, counted_qty, expected_qty, variance, unit_cost, variance_value
        from stock_count_review((select id from sc)) where not is_serialized order by product_id $$,
   $$ values ('00000000-0000-0000-0000-0000000009e1'::uuid, 4::numeric, 5::numeric, -1::numeric, 4.00::numeric, -4.00::numeric),
             ('00000000-0000-0000-0000-0000000009e2', 2, 2, 0, 4.00, 0.00),
             ('00000000-0000-0000-0000-0000000009e3', 2.5, 3, -0.5, 2.00, -1.00),
-            ('00000000-0000-0000-0000-0000000009e5', null, null, null, 3.00, null),
-            ('00000000-0000-0000-0000-0000000009e6', null, null, null, 3.00, null) $$,
+            ('00000000-0000-0000-0000-0000000009e5', null, 4, null, 3.00, null),
+            ('00000000-0000-0000-0000-0000000009e6', null, 6, null, 3.00, null) $$,
   'the review compares each count with what was on hand when it was counted: a sale since isn''t a shortage');
 select results_eq(
   $$ select barcode, outcome from stock_count_frames where stock_count_id = (select id from sc) order by barcode $$,
-  $$ values ('RC-1'::text, 'found'::text), ('RC-2', 'missing'), ('RC-3', 'back_in_stock'), ('RC-4', 'check'), ('RC-5', 'new') $$,
+  $$ values ('RC-1'::text, 'found'::text), ('RC-2', 'uncounted'), ('RC-3', 'check'), ('RC-4', 'check'), ('RC-5', 'new') $$,
   'each frame says what posting will do with it');
 select results_eq(
   $$ select counted_qty, expected_qty, variance from stock_count_review((select id from sc)) where is_serialized $$,
-  $$ values (2::numeric, 2::numeric, 0::numeric) $$,
-  'a racquet''s line counts frames seen against frames in stock when the count began');
+  $$ values (1::numeric, 1::numeric, 0::numeric) $$,
+  'a racquet''s line counts frames seen against frames expected; an out-of-area model''s unseen frames aren''t expected');
 
 -- Who can post, and what's checked ----------------------------------------------------------
+select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');
 select throws_ok($$ select post_stock_count((select id from sc), null, null) $$, '42501',
                  'Only an admin can post or cancel a stock count', 'staff can''t post a count');
 select throws_ok($$ select cancel_stock_count((select id from sc)) $$, '42501',
@@ -84,15 +88,14 @@ select throws_ok($$ select post_stock_count((select id from sc), null,
 select throws_ok($$ select post_stock_count((select id from sc), null, '["x"]') $$,
                  '22023', 'Reasons must be given per product', 'reasons are given per product');
 select throws_ok($$ select post_stock_count((select id from sc), array['00000000-0000-0000-0000-0000000009e1'::uuid], null) $$,
-                 '22023', (select format('Only products in SC-%s that haven''t been counted can be counted as 0', number)
-                             from stock_counts where id = (select id from sc)),
-                 'only an uncounted product can be counted as 0');
+                 '22023', 'Wilson Grip A has been counted since, so it can''t be counted as 0. Refresh the review.',
+                 'only an uncounted product can be counted as 0, and a counted one is named');
 
 -- Posting ------------------------------------------------------------------------------------
 select is(
   post_stock_count((select id from sc), array['00000000-0000-0000-0000-0000000009e5'::uuid],
                    '{"00000000-0000-0000-0000-0000000009e1": "  Torn packs ", "00000000-0000-0000-0000-0000000009e3": ""}'),
-  '{"adjusted": 3, "units_up": 1, "units_down": -6.5, "frames_retired": 1, "frames_back": 1}'::jsonb,
+  '{"adjusted": 3, "units_up": 0, "units_down": -5.5, "frames_retired": 0, "frames_back": 0}'::jsonb,
   'an admin posts the count and is told what changed');
 
 select results_eq(
@@ -124,21 +127,11 @@ select is((select count(*)::int from inventory_txns where stock_count_id = (sele
 
 select results_eq(
   $$ select barcode, status from product_units where product_id = '00000000-0000-0000-0000-0000000000b2' order by barcode $$,
-  $$ values ('RC-1'::text, 'in_stock'::text), ('RC-2', 'retired'), ('RC-3', 'in_stock'), ('RC-4', 'sold'), ('RC-5', 'in_stock') $$,
-  'a missing frame is retired, a retired one found goes back in stock, the rest are left alone');
-select results_eq(
-  $$ select u.barcode, c.from_status, c.to_status, c.reason, c.changed_by
-       from unit_status_changes c join product_units u on u.id = c.product_unit_id
-      where c.stock_count_id = (select id from sc) order by u.barcode $$,
-  $$ values ('RC-2'::text, 'in_stock'::text, 'retired'::text,
-             (select 'Not found in stock count SC-' || number from stock_counts where id = (select id from sc)),
-             '00000000-0000-0000-0000-0000000000a2'::uuid),
-            ('RC-3', 'retired', 'in_stock',
-             (select 'Found in stock count SC-' || number from stock_counts where id = (select id from sc)),
-             '00000000-0000-0000-0000-0000000000a2') $$,
-  'and each frame''s history names the count');
-select is((select count(*)::int from unit_status_changes where stock_count_id is not null
-            and stock_count_id <> (select id from sc)), 0, 'nothing else is marked as from a count');
+  $$ values ('RC-1'::text, 'in_stock'::text), ('RC-2', 'in_stock'), ('RC-3', 'retired'), ('RC-4', 'sold'), ('RC-5', 'in_stock') $$,
+  'a stray scan of an out-of-area racquet retires none of its other frames; one retired for another reason stays retired');
+select is((select count(*)::int from unit_status_changes c join product_units u on u.id = c.product_unit_id
+            where c.stock_count_id is not null and u.product_id = '00000000-0000-0000-0000-0000000000b2'), 0,
+          'so no frame''s history is marked as from the count');
 
 select results_eq(
   $$ select status, posted_by, posted_at is not null from stock_counts where id = (select id from sc) $$,
@@ -147,7 +140,7 @@ select results_eq(
 select results_eq(
   $$ select product_id, counted_qty, expected_qty, variance, reason from stock_count_review((select id from sc))
       order by product_id $$,
-  $$ values ('00000000-0000-0000-0000-0000000000b2'::uuid, 2::numeric, 2::numeric, 0::numeric, null::text),
+  $$ values ('00000000-0000-0000-0000-0000000000b2'::uuid, 1::numeric, 1::numeric, 0::numeric, null::text),
             ('00000000-0000-0000-0000-0000000009e1', 4, 5, -1, 'Torn packs'),
             ('00000000-0000-0000-0000-0000000009e2', 2, 2, 0, null),
             ('00000000-0000-0000-0000-0000000009e3', 2.5, 3, -0.5, null),
@@ -161,7 +154,7 @@ select isnt((select inventory_txn_id from stock_count_lines
 select throws_ok($$ select post_stock_count((select id from sc), null, null) $$, '22023',
                  (select format('SC-%s is already posted', number) from stock_counts where id = (select id from sc)),
                  'a count is posted once');
-select throws_ok($$ select count_stock_scan((select id from sc), '400000000001') $$, '22023',
+select throws_ok($$ select count_stock_scan((select id from sc), '400000000001') $$, '55000',
                  (select format('SC-%s is posted; nothing more can be counted in it', number)
                     from stock_counts where id = (select id from sc)),
                  'and nothing more is counted into it');

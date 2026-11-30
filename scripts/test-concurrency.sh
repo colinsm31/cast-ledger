@@ -620,7 +620,7 @@ else
   failures=$((failures + 1))
 fi
 
-# 29–30 need no other stock count open (only one can be), so they're skipped
+# 29–34 need no other stock count open (only one can be), so they're skipped
 # on a database where someone has left one open.
 OPEN_COUNT=$(psql_run -c "select coalesce((select 'SC-' || number from stock_counts where status = 'open'), '')")
 if [[ -n "$OPEN_COUNT" ]]; then
@@ -654,39 +654,46 @@ new_counted_count() {
   echo "$count"
 }
 
-# 31. A sale of a counted product while its count is being posted (0132):
-#     posting locks its products "for no key update", which the sale's
-#     key-share lock doesn't wait for. The count was taken before the sale,
-#     so stock ends up at what was counted less the one sold.
-COUNT_2=$(new_counted_count 3)
-SESSION_31="race-a-$$-31"
-( PGAPPNAME="$SESSION_31" psql "$DB_URL" -qAt -v ON_ERROR_STOP=1 \
-    -c "begin; select post_stock_count('${COUNT_2}', null, null); select pg_sleep(${HOLD_SECONDS}); commit;" >/dev/null 2>&1 ) &
-if wait_until_holding "$SESSION_31" $!; then
-  started=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
-  sale_ok=1
-  psql_run -c "select record_sale('[{\"product_id\":\"${COUNT_PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
-    '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')" >/dev/null || sale_ok=0
-  finished=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
-  wait
-  waited=$(perl -e "printf '%.2f', ${finished} - ${started}")
-  on_hand=$(psql_run -c "select on_hand from product_stock where product_id = '${COUNT_PRODUCT}'")
-  if [[ "$sale_ok" == "0" ]]; then
-    echo "FAILED - the sale during a count's posting was refused"
-    failures=$((failures + 1))
-  elif ! perl -e "exit(!(${waited} < ${HOLD_SECONDS} / 2))"; then
-    echo "FAILED - a sale waited ${waited}s for a count of the same product to post"
-    failures=$((failures + 1))
-  elif [[ "$on_hand" != "2.000" ]]; then
-    echo "FAILED - after a sale during posting, on hand is ${on_hand}, not 2 (3 counted, 1 sold)"
-    failures=$((failures + 1))
+# 31. A sale of a counted product while its count is being posted (0132,
+#     0133): posting doesn't lock the count's products, so the sale doesn't
+#     wait, with oversell blocking off or on. The count was taken before the
+#     sale, so stock ends up at what was counted less the one sold.
+sale_during_post() {
+  local mode="$1" count session started finished waited sale_ok on_hand
+  psql_run -c "update settings set block_oversell = ${mode} where id" >/dev/null
+  count=$(new_counted_count 3)
+  session="race-a-$$-31-${mode}"
+  ( PGAPPNAME="$session" psql "$DB_URL" -qAt -v ON_ERROR_STOP=1 \
+      -c "begin; select post_stock_count('${count}', null, null); select pg_sleep(${HOLD_SECONDS}); commit;" >/dev/null 2>&1 ) &
+  if wait_until_holding "$session" $!; then
+    started=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    sale_ok=1
+    psql_run -c "select record_sale('[{\"product_id\":\"${COUNT_PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+      '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')" >/dev/null || sale_ok=0
+    finished=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    wait
+    waited=$(perl -e "printf '%.2f', ${finished} - ${started}")
+    on_hand=$(psql_run -c "select on_hand from product_stock where product_id = '${COUNT_PRODUCT}'")
+    if [[ "$sale_ok" == "0" ]]; then
+      echo "FAILED - the sale during a count's posting was refused (block overselling ${mode})"
+      failures=$((failures + 1))
+    elif ! perl -e "exit(!(${waited} < ${HOLD_SECONDS} / 2))"; then
+      echo "FAILED - a sale waited ${waited}s for a count of the same product to post (block overselling ${mode})"
+      failures=$((failures + 1))
+    elif [[ "$on_hand" != "2.000" ]]; then
+      echo "FAILED - after a sale during posting, on hand is ${on_hand}, not 2 (3 counted, 1 sold; block overselling ${mode})"
+      failures=$((failures + 1))
+    else
+      echo "ok     - a sale isn't held up by a count being posted, and stock comes out right (block overselling ${mode}, ${waited}s, on hand ${on_hand})"
+    fi
   else
-    echo "ok     - a sale isn't held up by a count being posted, and stock comes out right (${waited}s, on hand ${on_hand})"
+    wait
+    failures=$((failures + 1))
   fi
-else
-  wait
-  failures=$((failures + 1))
-fi
+}
+sale_during_post false
+sale_during_post true
+psql_run -c "update settings set block_oversell = false where id" >/dev/null
 
 # 32. A scan while the count is being posted (0132): posting locks the count,
 #     so the scan waits and is then refused; it can't slip in uncounted.
@@ -704,6 +711,21 @@ n=$(race "select post_stock_count('${COUNT_4}', null, null)")
 check "one count posted twice at once" "$n" \
   "$(psql_run -c "select count(*) || ' adjustment(s), on hand ' || (select on_hand from product_stock
     where product_id = '${COUNT_PRODUCT}') from inventory_txns where stock_count_id = '${COUNT_4}'")"
+
+# 34. Two registers scan a product from outside the count's area at the same
+#     moment, the first scans of it (0131, 0133): one extra line is added and
+#     both scans count.
+COUNT_5=$(psql_run -c "select start_stock_count(array['${RACQUET_CATEGORY}'::uuid], null, '${RUN_TAG}')")
+n=$(race "select count_stock_scan('${COUNT_5}', '${RUN_TAG}-count')")
+lines=$(psql_run -c "select count(*) || ' line(s), counted ' || coalesce(max(counted_qty), 0) || ', in area ' || bool_or(in_area)
+  from stock_count_lines where stock_count_id = '${COUNT_5}' and product_id = '${COUNT_PRODUCT}'")
+if [[ "$n" == "2" && "$lines" == "1 line(s), counted 2.000, in area false" ]]; then
+  echo "ok     - an out-of-area product first scanned by two registers at once (${lines})"
+else
+  echo "FAILED - an out-of-area product first scanned by two registers at once: ${n} of 2 scans worked (${lines})"
+  failures=$((failures + 1))
+fi
+psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where id = '${COUNT_5}'" >/dev/null
 fi
 
 rm -rf "$RACE_DIR"

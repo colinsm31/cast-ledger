@@ -100,8 +100,8 @@ select is((select count(*)::int from stock_count_units u join product_units p on
             where u.stock_count_id = (select id from sc) and p.barcode = 'RC-1'), 0, 'and a mis-scan is unticked');
 select results_eq(
   $$ select barcode, status, seen from stock_count_frames where stock_count_id = (select id from sc) order by barcode nulls last $$,
-  $$ values ('RC-1'::text, 'in_stock'::text, false), ('RC-2', 'in_stock', false), (null, 'in_stock', true) $$,
-  'the count lists the racquet''s frames in stock, and which were seen');
+  $$ values (null::text, 'in_stock'::text, true) $$,
+  'staff see only the frames they''ve seen and frames without a barcode: the count is blind (0133)');
 
 -- Typing a number ------------------------------------------------------------------------------------
 select is(set_stock_count_qty((select id from sc), '00000000-0000-0000-0000-0000000009e1', 7.5), 7.5,
@@ -127,7 +127,7 @@ select results_eq(
 select tests.clear_authentication();
 update stock_counts set status = 'cancelled', cancelled_at = now() where id = (select id from sc);
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');
-select throws_ok($$ select count_stock_scan((select id from sc), '400000000001') $$, '22023',
+select throws_ok($$ select count_stock_scan((select id from sc), '400000000001') $$, '55000',
                  (select format('SC-%s is cancelled; nothing more can be counted in it', number)
                     from stock_counts where id = (select id from sc)),
                  'nothing is counted into a count that''s closed');

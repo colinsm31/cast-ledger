@@ -71,6 +71,8 @@ select is(
     'set_user_role',
     -- writes: calls require_staff() (0131)
     'start_stock_count',
+    -- read-only: calls require_staff(), then admins only while the count is open (0133)
+    'stock_count_review',
     -- read-only: call require_staff()
     'string_change_quote', 'string_job_side', 'string_job_strings_price'
   ]::text[],
