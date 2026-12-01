@@ -61,7 +61,7 @@ select tests.clear_authentication();
 select ok((select ready_email_body like '%Job status: {status_link}%' and ready_sms_body like '%Job status: {status_link}%'
              from settings where id), 'the default templates have a job status line');
 select is(ready_template(E'Hi\nJob status: {status_link}\nBye', ''), E'Hi\nBye', 'without a link, its line is left out');
-select is(ready_template('Hi. See {status_link}', null), '', 'a one-line template with the link is left empty');
+select is(ready_template('Hi. See {status_link}', null), 'Hi. See', 'a one-line template keeps its words, without the link (0139)');
 select is(ready_template(E'Hi\nSee {status_link}', 'x'), E'Hi\nSee {status_link}', 'with a link, the template is kept');
 
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');

@@ -49,8 +49,8 @@ create temp table q2 as
 select quote_sale('[{"product_id":"00000000-0000-0000-0000-0000000000b1","qty":1,"unit_price":20,
                      "group_id":"00000000-0000-0000-0000-000000000991"}]'::jsonb,
                   '00000000-0000-0000-0000-000000000c91', '{"discount":0.05}'::jsonb) as q;
-select is((select (q->>'max_discount_percent')::numeric from q2), 5.00, 'a ticket discount on top counts only what''s off the group price');
-select ok((select q->'problems'->0->>'message' from q2) like '5% off is over the staff limit of 0%%', 'and needs an admin');
+select is((select (q->>'max_discount_percent')::numeric from q2), 4.50, 'a ticket discount on top counts only what staff took off the catalog price ($0.90 of $20, 0139)');
+select ok((select q->'problems'->0->>'message' from q2) like '4.5% off is over the staff limit of 0%%', 'and needs an admin');
 
 -- ---------------------------------------------------------------------------
 -- String jobs: labour down to the group's price
