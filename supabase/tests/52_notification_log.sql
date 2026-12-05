@@ -29,7 +29,7 @@ select is(render_template(null, null), '', 'an empty template');
 select is(job_ready_values('00000000-0000-0000-0000-000000000f05'),
           jsonb_build_object('first_name', 'Sam', 'last_name', 'Ready',
                              'job_number', 'J' || (select job_number from string_jobs where id = '00000000-0000-0000-0000-000000000f05'),
-                             'racquet', 'Wilson Blade 98', 'shop_name', 'Ace Racquets'),
+                             'racquet', 'Wilson Blade 98', 'shop_name', 'Ace Racquets', 'status_link', ''),
           'a job''s values');
 select throws_like($$ update settings set ready_sms_body = repeat('x', 321) where id $$,
                    '%ck_settings_ready_templates%', 'a text template is at most 320 characters');
@@ -49,7 +49,7 @@ select results_eq(
             ('sms', '+14155550123', null, 'queued', '00000000-0000-0000-0000-0000000000a1') $$,
   'an email and a text are queued for the opted-in customer');
 select ok((select body from notifications where string_job_id = '00000000-0000-0000-0000-000000000f05' and channel = 'sms')
-          like 'Hi Sam, your Wilson Blade 98 is strung and ready at Ace Racquets (job J%). Reply STOP to opt out.',
+          like E'Hi Sam, your Wilson Blade 98 is strung and ready at Ace Racquets (job J%).\nReply STOP to opt out.',
           'the text is filled in from the template');
 select ok((select body from notifications where string_job_id = '00000000-0000-0000-0000-000000000f05' and channel = 'email')
           like E'Hi Sam,\n\nYour Wilson Blade 98 is strung and ready to pick up (job J%', 'so is the email');

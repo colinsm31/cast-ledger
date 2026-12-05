@@ -31371,4 +31371,1639 @@ $$;
 revoke all on function report_stringing_summary(timestamptz, timestamptz) from public, anon;
 grant execute on function report_stringing_summary(timestamptz, timestamptz) to authenticated;
 
+-- >>> supabase/migrations/0135_job_status_links.sql
+-- =============================================================================
+-- 0135_job_status_links.sql — a link where the customer sees their job
+-- (AceStock, Phase 6B)
+--
+-- Before:
+--   • The ready message said the racquet was ready, and nothing more. A
+--     customer who wanted the setup or what they owe phoned the shop.
+--
+-- Now:
+--   1. Each string job has a status_token: 128 random bits, URL-safe, unique.
+--      Staff read it (to copy the link); only new_job_status_link changes it.
+--   2. Settings hold the shop's web address (status_link_base_url; empty =
+--      links off) and how many days a link keeps working after the job is
+--      picked up or cancelled (status_link_days, default 30). The link is
+--      <address>/status/<token>.
+--   3. The ready templates get {status_link}. While links are off, a line
+--      that has {status_link} is left out of the message, so no half-sentence
+--      is sent. The default templates gain a "Job status" line; templates an
+--      admin already changed are left alone.
+--   4. job_status_for_link(token) — what the customer's page shows: first
+--      name, job number, racquet, where the job stands, promised time, the
+--      setup, price and balance due, and the shop's name and address. Nothing
+--      else about the customer. Service role only: the job-status Edge Function
+--      calls it, so signed-out visitors still can't call any owner-rights
+--      function (test 13). An unknown, expired or switched-off link answers
+--      null, all the same.
+--   5. new_job_status_link(job) — staff replace a job's link (one forwarded by
+--      mistake); the old link stops working.
+--
+-- Re-runnable.
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- 1. The token
+-- -----------------------------------------------------------------------------
+-- 16 random bytes as unpadded base64url: 22 characters.
+create or replace function new_status_token()
+returns text
+language sql
+volatile
+set search_path = public, pg_temp
+as $$
+  select translate(rtrim(encode(extensions.gen_random_bytes(16), 'base64'), '='), '+/', '-_')
+$$;
+-- Staff run it as the column default when they add a job.
+revoke all on function new_status_token() from public, anon;
+grant execute on function new_status_token() to authenticated;
+
+alter table string_jobs add column if not exists status_token text;
+update string_jobs set status_token = new_status_token() where status_token is null;
+alter table string_jobs alter column status_token set default new_status_token();
+alter table string_jobs alter column status_token set not null;
+create unique index if not exists string_jobs_status_token_key on string_jobs (status_token);
+comment on column string_jobs.status_token is
+  'Secret in the customer''s job status link (/status/<token>); replaced by new_job_status_link';
+
+-- -----------------------------------------------------------------------------
+-- 2. Settings
+-- -----------------------------------------------------------------------------
+alter table settings add column if not exists status_link_base_url text;
+alter table settings add column if not exists status_link_days integer not null default 30;
+
+alter table settings drop constraint if exists ck_settings_status_link;
+alter table settings add constraint ck_settings_status_link check (
+  (status_link_base_url is null
+   or (status_link_base_url ~ '^https?://[^\s/?#]+(/[^\s?#]*)?$'
+       and char_length(status_link_base_url) <= 200))
+  and status_link_days between 1 and 365
+);
+comment on column settings.status_link_base_url is
+  'The shop''s web address for customer job links, e.g. https://shop.example.com; empty = links off';
+comment on column settings.status_link_days is
+  'Days a customer job link keeps working after pickup or cancel';
+
+grant update (status_link_base_url, status_link_days) on settings to authenticated;
+
+-- The link for one job, or null while links are off.
+create or replace function job_status_link(p_token text)
+returns text
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select rtrim(s.status_link_base_url, '/') || '/status/' || p_token
+    from settings s
+   where s.id and nullif(btrim(s.status_link_base_url), '') is not null
+$$;
+revoke all on function job_status_link(text) from public, anon;
+grant execute on function job_status_link(text) to authenticated;
+
+-- -----------------------------------------------------------------------------
+-- 3. Templates
+-- -----------------------------------------------------------------------------
+-- Defaults with the new line; a template still on the old default moves to
+-- the new one.
+alter table settings alter column ready_email_body set default
+  E'Hi {first_name},\n\nYour {racquet} is strung and ready to pick up (job {job_number}).\nJob status: {status_link}\n\nThanks,\n{shop_name}';
+alter table settings alter column ready_sms_body set default
+  E'Hi {first_name}, your {racquet} is strung and ready at {shop_name} (job {job_number}).\nJob status: {status_link}\nReply STOP to opt out.';
+
+update settings
+   set ready_email_body = E'Hi {first_name},\n\nYour {racquet} is strung and ready to pick up (job {job_number}).\nJob status: {status_link}\n\nThanks,\n{shop_name}'
+ where ready_email_body = E'Hi {first_name},\n\nYour {racquet} is strung and ready to pick up (job {job_number}).\n\nThanks,\n{shop_name}';
+update settings
+   set ready_sms_body = E'Hi {first_name}, your {racquet} is strung and ready at {shop_name} (job {job_number}).\nJob status: {status_link}\nReply STOP to opt out.'
+ where ready_sms_body = 'Hi {first_name}, your {racquet} is strung and ready at {shop_name} (job {job_number}). Reply STOP to opt out.';
+
+-- A template ready to fill: while there's no link, lines with {status_link}
+-- are taken out.
+create or replace function ready_template(p_template text, p_link text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case
+    when nullif(p_link, '') is not null then coalesce(p_template, '')
+    else regexp_replace(coalesce(p_template, ''), '[^\n]*\{status_link\}[^\n]*(\n|$)', '', 'g')
+  end
+$$;
+grant execute on function ready_template(text, text) to authenticated;
+
+-- As 0086, plus status_link (empty while links are off).
+create or replace function job_ready_values(p_job_id uuid)
+returns jsonb
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select jsonb_build_object(
+           'first_name',  c.first_name,
+           'last_name',   c.last_name,
+           'job_number',  'J' || j.job_number,
+           'racquet',     coalesce(nullif(btrim(concat_ws(' ', r.brand, r.model)), ''), 'racquet'),
+           'shop_name',   coalesce(nullif(btrim(s.shop_name), ''), 'the shop'),
+           'status_link', coalesce(job_status_link(j.status_token), ''))
+    from string_jobs j
+    join customer_rackets r on r.id = j.customer_racket_id
+    join customers c on c.id = r.customer_id
+    cross join settings s
+   where j.id = p_job_id
+$$;
+revoke all on function job_ready_values(uuid) from public, anon;
+grant execute on function job_ready_values(uuid) to authenticated;
+
+-- As 0086, with each template passed through ready_template first.
+create or replace function queue_job_ready()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_customer customers%rowtype;
+  v_values   jsonb;
+  v_settings settings%rowtype;
+  v_link     text;
+begin
+  if new.status <> 'complete' or old.status = 'complete' then
+    return null;
+  end if;
+  select c.* into v_customer
+    from customer_rackets r join customers c on c.id = r.customer_id
+   where r.id = new.customer_racket_id;
+  if not found or not v_customer.is_active then
+    return null;
+  end if;
+  select * into v_settings from settings where id;
+  v_values := job_ready_values(new.id);
+  v_link := v_values->>'status_link';
+
+  if v_customer.email_opt_in and is_valid_email(v_customer.email) then
+    insert into notifications (kind, channel, customer_id, string_job_id, to_address, subject, body)
+    values ('job_ready', 'email', v_customer.id, new.id, btrim(v_customer.email),
+            render_template(ready_template(v_settings.ready_email_subject, v_link), v_values),
+            render_template(ready_template(v_settings.ready_email_body, v_link), v_values));
+  end if;
+  if v_customer.sms_opt_in and phone_e164(v_customer.phone_number) is not null then
+    insert into notifications (kind, channel, customer_id, string_job_id, to_address, body)
+    values ('job_ready', 'sms', v_customer.id, new.id, phone_e164(v_customer.phone_number),
+            render_template(ready_template(v_settings.ready_sms_body, v_link), v_values));
+  end if;
+  return null;
+end;
+$$;
+revoke all on function queue_job_ready() from public, anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- 4. What the customer's page shows (service role only)
+-- -----------------------------------------------------------------------------
+create or replace function job_status_for_link(p_token text)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_job      string_jobs%rowtype;
+  v_customer customers%rowtype;
+  v_racket   customer_rackets%rowtype;
+  v_settings settings%rowtype;
+  v_closed   timestamptz;
+  v_open     boolean;
+begin
+  if p_token is null or p_token !~ '^[A-Za-z0-9_-]{22}$' then
+    return null;
+  end if;
+  select * into v_settings from settings where id;
+  if nullif(btrim(v_settings.status_link_base_url), '') is null then
+    return null;
+  end if;
+  select * into v_job from string_jobs where status_token = p_token;
+  if not found then
+    return null;
+  end if;
+  v_closed := case v_job.status
+                when 'delivered' then v_job.delivered_at
+                when 'cancelled' then coalesce(v_job.cancelled_at, v_job.refunded_at, v_job.updated_at)
+              end;
+  if v_closed is not null and v_closed < now() - make_interval(days => v_settings.status_link_days) then
+    return null;
+  end if;
+  select * into v_racket from customer_rackets where id = v_job.customer_racket_id;
+  select * into v_customer from customers where id = v_racket.customer_id;
+  v_open := v_job.status <> 'cancelled' and v_job.paid_sale_id is null;
+
+  return jsonb_build_object(
+    'shop_name',     coalesce(nullif(btrim(v_settings.shop_name), ''), 'the shop'),
+    'shop_address',  nullif(btrim(v_settings.shop_address), ''),
+    'time_zone',     v_settings.time_zone,
+    'job_number',    'J' || v_job.job_number,
+    'first_name',    v_customer.first_name,
+    'racquet',       coalesce(nullif(btrim(concat_ws(' ', v_racket.brand, v_racket.model)), ''), 'Racquet'),
+    'status',        v_job.status,
+    'is_rush',       v_job.is_rush,
+    'promised_at',   v_job.promised_at,
+    'entered_at',    v_job.entered_at,
+    'completed_at',  v_job.completed_at,
+    'delivered_at',  v_job.delivered_at,
+    'mains',         jsonb_build_object(
+                       'string',            nullif(btrim(concat_ws(' ', v_job.main_brand, v_job.main_string)), ''),
+                       'tension',           v_job.main_tension,
+                       'customer_supplied', v_job.main_customer_supplied),
+    'crosses',       jsonb_build_object(
+                       'string',            nullif(btrim(concat_ws(' ', v_job.cross_brand, v_job.cross_string)), ''),
+                       'tension',           v_job.cross_tension,
+                       'customer_supplied', v_job.cross_customer_supplied),
+    'price',         v_job.price,
+    'paid',          v_job.paid_sale_id is not null,
+    'refunded',      v_job.refunded_at is not null,
+    'balance_due',   case when v_open then coalesce(v_job.price, 0) else 0 end,
+    'plus_tax',      v_open and coalesce(v_job.price, 0) > 0 and coalesce(v_settings.tax_stringing, false)
+                       and v_settings.tax_rate > 0 and not coalesce(v_customer.tax_exempt, false));
+end;
+$$;
+revoke all on function job_status_for_link(text) from public, anon, authenticated;
+grant execute on function job_status_for_link(text) to service_role;
+
+-- -----------------------------------------------------------------------------
+-- 5. Replacing a link
+-- -----------------------------------------------------------------------------
+create or replace function new_job_status_link(p_job_id uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_token text := new_status_token();
+begin
+  perform require_staff();
+  update string_jobs set status_token = v_token where id = p_job_id;
+  if not found then
+    raise exception 'This string job is no longer on file';
+  end if;
+  return v_token;
+end;
+$$;
+revoke all on function new_job_status_link(uuid) from public, anon;
+grant execute on function new_job_status_link(uuid) to authenticated;
+
+-- >>> supabase/migrations/0136_player_profiles.sql
+-- =============================================================================
+-- 0136_player_profiles.sql — a player profile on each customer (AceStock, Phase 6B)
+--
+-- Before:
+--   • Drop-off offered the racquet's and the customer's last setups (3A); the
+--     customer's preferred setup wasn't kept anywhere.
+--
+-- Now, on customers (one profile per customer, so columns, not a table):
+--   1. preferred_main_product_id / preferred_main_tension and the same for
+--      crosses: the setup the player asks for. Strings must be catalog
+--      strings when chosen; a tension can be kept on its own.
+--   2. play_level: from the shop's own list (lookup kind 'play_level', seeded
+--      with the usual ratings and editable like the other lists).
+--   3. player_notes: anything else the stringer should know.
+-- Team, club and coach come from group memberships (0137), not typed here.
+--
+-- Staff read and change them like the rest of the customer record.
+-- Re-runnable.
+-- =============================================================================
+
+alter table customers add column if not exists preferred_main_product_id  uuid references products (id) on delete set null;
+alter table customers add column if not exists preferred_main_tension     numeric(4, 1);
+alter table customers add column if not exists preferred_cross_product_id uuid references products (id) on delete set null;
+alter table customers add column if not exists preferred_cross_tension    numeric(4, 1);
+alter table customers add column if not exists play_level                 text;
+alter table customers add column if not exists player_notes               text;
+
+alter table customers drop constraint if exists ck_customers_player_profile;
+alter table customers add constraint ck_customers_player_profile check (
+  (preferred_main_tension is null or (preferred_main_tension between 10 and 90 and preferred_main_tension <> 'NaN'))
+  and (preferred_cross_tension is null or (preferred_cross_tension between 10 and 90 and preferred_cross_tension <> 'NaN'))
+  and (play_level is null or char_length(btrim(play_level)) between 1 and 40)
+  and (player_notes is null or char_length(player_notes) <= 500)
+);
+
+comment on column customers.preferred_main_product_id  is 'Player profile: the mains string the player prefers (a catalog string)';
+comment on column customers.preferred_main_tension     is 'Player profile: preferred mains tension (lbs)';
+comment on column customers.preferred_cross_product_id is 'Player profile: the crosses string the player prefers (a catalog string)';
+comment on column customers.preferred_cross_tension    is 'Player profile: preferred crosses tension (lbs)';
+comment on column customers.play_level                 is 'Player profile: level, from lookup kind play_level (e.g. 3.5)';
+comment on column customers.player_notes               is 'Player profile: notes for the stringer';
+
+create index if not exists customers_preferred_main_idx  on customers (preferred_main_product_id)  where preferred_main_product_id is not null;
+create index if not exists customers_preferred_cross_idx on customers (preferred_cross_product_id) where preferred_cross_product_id is not null;
+
+grant update (preferred_main_product_id, preferred_main_tension, preferred_cross_product_id,
+              preferred_cross_tension, play_level, player_notes) on customers to authenticated;
+
+-- A preferred string must be a catalog string when it's chosen or changed (a
+-- string made inactive later stays on the profile, shown as it is).
+create or replace function guard_player_profile()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_side    text;
+  v_product uuid;
+  v_old     uuid;
+  v_label   text;
+  v_string  boolean;
+  v_active  boolean;
+begin
+  foreach v_side in array array['mains', 'crosses'] loop
+    if v_side = 'mains' then
+      v_product := new.preferred_main_product_id;
+      v_old := case when tg_op = 'UPDATE' then old.preferred_main_product_id end;
+    else
+      v_product := new.preferred_cross_product_id;
+      v_old := case when tg_op = 'UPDATE' then old.preferred_cross_product_id end;
+    end if;
+    if v_product is not null and v_product is distinct from v_old then
+      select trim(coalesce(p.brand || ' ', '') || p.name), c.name = 'Strings', p.is_active
+        into v_label, v_string, v_active
+        from products p left join categories c on c.id = p.category_id
+       where p.id = v_product;
+      if not coalesce(v_string, false) then
+        raise exception 'The preferred % (%) isn''t a string', v_side, coalesce(v_label, 'unknown product');
+      end if;
+      if not v_active then
+        raise exception '% is no longer active, so it can''t be a preferred string', v_label;
+      end if;
+    end if;
+  end loop;
+  new.play_level := nullif(btrim(new.play_level), '');
+  new.player_notes := nullif(btrim(new.player_notes), '');
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_guard_player_profile on customers;
+create trigger trg_guard_player_profile
+  before insert or update of preferred_main_product_id, preferred_cross_product_id, play_level, player_notes
+  on customers for each row execute function guard_player_profile();
+
+-- The usual ratings, so the list isn't empty on day one.
+insert into lookup_values (kind, value)
+select 'play_level', v
+  from unnest(array['Beginner', '2.5', '3.0', '3.5', '4.0', '4.5', '5.0+', 'Junior']) v
+on conflict (kind, value) do nothing;
+
+-- >>> supabase/migrations/0137_customer_groups.sql
+-- =============================================================================
+-- 0137_customer_groups.sql — coach, team and club accounts (AceStock, Phase 6B)
+--
+-- Adds:
+--   1. customer_groups — a coach's players, a team or a club: its name, kind
+--      (coach / team / club), the coach or contact (a customer), its pricing
+--      (a percent off products and a stringing labour price, both optional;
+--      0138 applies them at the register), whether it's active, and notes.
+--   2. customer_group_members — which customers are in which group, who added
+--      them and when. A customer can be in several groups (0138: the best
+--      price wins).
+--
+-- Everyone signed in reads both; only admins add, change or remove (a group
+-- gives standing discounts). A group used by a sale can't be deleted
+-- (0138's sale_lines.customer_group_id), so it's made inactive instead.
+-- Re-runnable.
+-- =============================================================================
+
+create table if not exists customer_groups (
+  id                       uuid primary key default gen_random_uuid(),
+  name                     text not null,
+  kind                     text not null check (kind in ('coach', 'team', 'club')),
+  contact_customer_id      uuid references customers (id) on delete set null,
+  product_discount_percent numeric not null default 0,
+  stringing_labor_price    numeric,
+  is_active                boolean not null default true,
+  notes                    text,
+  created_by               uuid references profiles (id) default auth.uid(),
+  created_at               timestamptz not null default now(),
+  updated_at               timestamptz not null default now(),
+  constraint ck_customer_groups_name check (name = btrim(name) and char_length(name) between 1 and 80),
+  constraint ck_customer_groups_discount check (
+    product_discount_percent between 0 and 100 and product_discount_percent <> 'NaN'
+    and product_discount_percent = round(product_discount_percent, 2)),
+  constraint ck_customer_groups_labor check (
+    stringing_labor_price is null
+    or (stringing_labor_price >= 0 and stringing_labor_price <> 'NaN'
+        and stringing_labor_price = round(stringing_labor_price, 2))),
+  constraint ck_customer_groups_notes check (notes is null or char_length(notes) <= 500)
+);
+create unique index if not exists customer_groups_name_key on customer_groups (lower(name));
+comment on table customer_groups is
+  'Coach, team and club accounts, with group pricing applied at the register (0138)';
+comment on column customer_groups.product_discount_percent is 'Percent off products for members (0 = none)';
+comment on column customer_groups.stringing_labor_price    is 'Stringing labour price for members; null = the shop''s usual price';
+
+create table if not exists customer_group_members (
+  group_id     uuid not null references customer_groups (id) on delete cascade,
+  customer_id  uuid not null references customers (id) on delete cascade,
+  added_by     uuid references profiles (id) default auth.uid(),
+  added_at     timestamptz not null default now(),
+  primary key (group_id, customer_id)
+);
+create index if not exists customer_group_members_customer_idx on customer_group_members (customer_id);
+comment on table customer_group_members is 'Which customers are in which coach, team or club group';
+
+drop trigger if exists trg_customer_groups_updated_at on customer_groups;
+create trigger trg_customer_groups_updated_at before update on customer_groups
+  for each row execute function set_updated_at();
+
+-- Access: staff read; admins write.
+alter table customer_groups enable row level security;
+alter table customer_group_members enable row level security;
+
+drop policy if exists customer_groups_staff_read on customer_groups;
+create policy customer_groups_staff_read on customer_groups for select to authenticated using (is_staff());
+drop policy if exists customer_groups_admin_insert on customer_groups;
+create policy customer_groups_admin_insert on customer_groups for insert to authenticated with check (is_admin());
+drop policy if exists customer_groups_admin_update on customer_groups;
+create policy customer_groups_admin_update on customer_groups for update to authenticated using (is_admin()) with check (is_admin());
+drop policy if exists customer_groups_admin_delete on customer_groups;
+create policy customer_groups_admin_delete on customer_groups for delete to authenticated using (is_admin());
+
+drop policy if exists customer_group_members_staff_read on customer_group_members;
+create policy customer_group_members_staff_read on customer_group_members for select to authenticated using (is_staff());
+drop policy if exists customer_group_members_admin_insert on customer_group_members;
+create policy customer_group_members_admin_insert on customer_group_members for insert to authenticated with check (is_admin());
+drop policy if exists customer_group_members_admin_delete on customer_group_members;
+create policy customer_group_members_admin_delete on customer_group_members for delete to authenticated using (is_admin());
+
+revoke all on customer_groups, customer_group_members from anon, authenticated;
+grant select, delete on customer_groups to authenticated;
+grant insert (id, name, kind, contact_customer_id, product_discount_percent, stringing_labor_price, is_active, notes)
+  on customer_groups to authenticated;
+grant update (name, kind, contact_customer_id, product_discount_percent, stringing_labor_price, is_active, notes)
+  on customer_groups to authenticated;
+grant select, delete on customer_group_members to authenticated;
+grant insert (group_id, customer_id) on customer_group_members to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on customer_groups;
+create trigger trg_enforce_staff_writer before insert or update or delete on customer_groups
+  for each statement execute function enforce_staff_writer();
+drop trigger if exists trg_enforce_staff_writer on customer_group_members;
+create trigger trg_enforce_staff_writer before insert or update or delete on customer_group_members
+  for each statement execute function enforce_staff_writer();
+
+-- >>> supabase/migrations/0138_group_pricing.sql
+-- =============================================================================
+-- 0138_group_pricing.sql — coach, team and club prices at the register
+-- (AceStock, Phase 6B)
+--
+-- Before:
+--   • A group's pricing (0137) was only written down; a discount had to be
+--     typed by hand and counted against the staff limit.
+--
+-- Now:
+--   1. A sale line may carry group_id. The server checks the group is active
+--      and the ticket's customer is in it, then works out the discount
+--      itself: products get the group's percent off; a string job's labour
+--      comes down to the group's labour price. It's saved as the line's
+--      discount with the reason "Group: <name>", and the group on
+--      sale_lines.customer_group_id. A line with a group price takes no other
+--      line discount (a ticket discount still applies on top).
+--   2. The staff limit counts only what's taken off the group price: the
+--      group discount itself never needs an admin.
+--   3. quote_sale and record_sale (and so record_exchange, which uses
+--      record_sale) pass the ticket's customer to sale_totals for the check.
+--      Choosing the best group is the register's job; the server only
+--      accepts groups the customer is really in.
+-- Otherwise as sale_totals 0058, quote_sale 0093 and record_sale 0133.
+-- Re-runnable.
+-- =============================================================================
+
+alter table sale_lines add column if not exists customer_group_id uuid references customer_groups (id) on delete restrict;
+create index if not exists sale_lines_customer_group_idx on sale_lines (customer_group_id) where customer_group_id is not null;
+comment on column sale_lines.customer_group_id is 'The coach, team or club group whose price the line was sold at (0138)';
+
+-- The ticket as sale_totals reads it: the caller's customer always replaces
+-- any customer_id the register sent.
+create or replace function sale_ticket_with_customer(p_ticket jsonb, p_customer_id uuid)
+returns jsonb
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select (coalesce(p_ticket, '{}'::jsonb) - 'customer_id')
+         || case when p_customer_id is null then '{}'::jsonb
+                 else jsonb_build_object('customer_id', p_customer_id) end
+$$;
+revoke all on function sale_ticket_with_customer(jsonb, uuid) from public, anon, authenticated;
+
+-- A line's group price: null when the line has none (or the group takes
+-- nothing off it); otherwise the group, what comes off each item, the
+-- discount as entered (a fraction, or dollars when over $1) and the reason.
+create or replace function group_line_price(p_line jsonb, p_customer_id uuid)
+returns jsonb
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_group_id uuid := nullif(p_line->>'group_id', '')::uuid;
+  v_group    customer_groups%rowtype;
+  v_price    numeric;
+  v_labor    numeric;
+  v_each     numeric;
+  v_entered  numeric;
+begin
+  if v_group_id is null then
+    return null;
+  end if;
+  if nullif(p_line->>'gift_card_id', '') is not null then
+    raise exception 'A gift card sale can''t have a group price';
+  end if;
+  select * into v_group from customer_groups where id = v_group_id;
+  if not found then
+    raise exception 'That group is no longer on file: take the group price off and try again';
+  end if;
+  if not v_group.is_active then
+    raise exception '% is no longer active: take the group price off and try again', v_group.name;
+  end if;
+  if p_customer_id is null
+     or not exists (select 1 from customer_group_members m
+                     where m.group_id = v_group_id and m.customer_id = p_customer_id) then
+    raise exception 'The customer on this ticket isn''t in %: take the group price off and try again', v_group.name;
+  end if;
+
+  v_price := (p_line->>'unit_price')::numeric;
+  if nullif(p_line->>'product_id', '') is not null then
+    v_entered := v_group.product_discount_percent / 100;
+    v_each := discount_each(v_price, v_entered);
+  elsif nullif(p_line->>'string_job_id', '') is not null and v_group.stringing_labor_price is not null then
+    select labor_price into v_labor from string_jobs where id = nullif(p_line->>'string_job_id', '')::uuid;
+    v_each := least(v_price, greatest(0, coalesce(v_labor, 0) - v_group.stringing_labor_price));
+    v_entered := case when v_each > 1 then v_each when v_price > 0 then round(v_each / v_price, 4) end;
+  else
+    v_each := 0;
+  end if;
+  if v_each <= 0 then
+    return null;
+  end if;
+  if coalesce(nullif(p_line->>'discount', '')::numeric, 0) <> 0 then
+    raise exception 'A line with a group price can''t take another line discount: take the group price off, or use a ticket discount';
+  end if;
+  return jsonb_build_object('group_id', v_group.id, 'each', v_each, 'entered', v_entered,
+                            'reason', 'Group: ' || v_group.name);
+end;
+$$;
+revoke all on function group_line_price(jsonb, uuid) from public, anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- sale_totals
+-- -----------------------------------------------------------------------------
+create or replace function sale_totals(p_lines jsonb, p_ticket jsonb DEFAULT NULL::jsonb, p_tax_exempt boolean DEFAULT false)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_rate        numeric;
+  v_tax_string  boolean;
+  v_cap         numeric;
+  v_line        jsonb;
+  v_qty         integer;
+  v_price       numeric;
+  v_line_each   numeric;
+  v_ticket_each numeric;
+  v_unit        numeric;
+  v_line_total  numeric;
+  v_taxed       boolean;
+  v_list        numeric;
+  v_changed     boolean;
+  v_eligible    boolean;
+  v_base        numeric;
+  v_percent     numeric;
+  v_ticket      numeric := nullif(nullif(p_ticket->>'discount', '')::numeric, 0);
+  v_ticket_dollars boolean := false;
+  v_after_line  numeric := 0;
+  v_lines       jsonb := '[]'::jsonb;
+  v_subtotal    numeric := 0;
+  v_taxable     numeric := 0;
+  v_discounts   numeric := 0;
+  v_max_percent numeric := 0;
+  v_tax         numeric;
+  -- Group pricing (0138): the ticket's customer, as the caller passed it.
+  v_customer    uuid := nullif(p_ticket->>'customer_id', '')::uuid;
+  v_group       jsonb;
+  v_group_each  numeric;
+  v_cap_base    numeric;
+begin
+  select tax_rate, tax_stringing, staff_discount_cap into v_rate, v_tax_string, v_cap from settings where id = true;
+  -- A tax-exempt customer pays no tax on anything.
+  v_rate       := case when coalesce(p_tax_exempt, false) then 0 else coalesce(v_rate, 0) end;
+  v_tax_string := coalesce(v_tax_string, false);
+
+  -- What the eligible items cost after their line discounts: the base a
+  -- dollar ticket discount is spread over.
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb))
+  loop
+    v_group := group_line_price(v_line, v_customer);
+    if nullif(v_line->>'gift_card_id', '') is null then
+      v_price := (v_line->>'unit_price')::numeric;
+      v_after_line := v_after_line
+        + (v_line->>'qty')::integer * (v_price - coalesce((v_group->>'each')::numeric,
+                                                          discount_each(v_price, nullif(v_line->>'discount', '')::numeric)));
+    elsif coalesce(nullif(v_line->>'discount', '')::numeric, 0) <> 0 then
+      raise exception 'A gift card sale can''t be discounted';
+    end if;
+  end loop;
+
+  if v_ticket is not null and v_ticket > 1 then
+    if v_ticket <> round(v_ticket, 2) then
+      raise exception 'A dollar discount must be in whole cents';
+    end if;
+    if v_ticket > v_after_line then
+      raise exception 'A $% ticket discount is more than the $% of items it applies to',
+        to_char(v_ticket, 'FM999999990.00'), to_char(v_after_line, 'FM999999990.00');
+    end if;
+    v_ticket_dollars := true;
+  elsif v_ticket is not null and v_ticket < 0 then
+    raise exception 'A discount can''t be negative';
+  end if;
+
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb)) with ordinality order by ordinality
+  loop
+    v_qty      := (v_line->>'qty')::integer;
+    v_price    := (v_line->>'unit_price')::numeric;
+    v_eligible := nullif(v_line->>'gift_card_id', '') is null;
+    v_line_each   := 0;
+    v_ticket_each := 0;
+    v_group       := group_line_price(v_line, v_customer);
+    v_group_each  := coalesce((v_group->>'each')::numeric, 0);
+    if v_eligible then
+      v_line_each := coalesce((v_group->>'each')::numeric, discount_each(v_price, nullif(v_line->>'discount', '')::numeric));
+      v_ticket_each := case
+        when v_ticket is null then 0
+        -- Multiply before dividing, so an exact half cent rounds up as it should.
+        when v_ticket_dollars then round((v_price - v_line_each) * v_ticket / v_after_line, 2)
+        else discount_each(v_price - v_line_each, v_ticket)
+      end;
+    end if;
+    v_unit       := v_price - v_line_each - v_ticket_each;
+    v_line_total := v_qty * v_unit;
+    v_taxed := case
+      when nullif(v_line->>'product_id', '') is not null then true
+      when nullif(v_line->>'string_job_id', '') is not null then v_tax_string
+      else false
+    end;
+    v_list := case
+      when nullif(v_line->>'product_id', '') is not null then
+        (select sell_price from products where id = nullif(v_line->>'product_id', '')::uuid)
+      when nullif(v_line->>'string_job_id', '') is not null then
+        (select price from string_jobs where id = nullif(v_line->>'string_job_id', '')::uuid)
+    end;
+    v_changed := v_list is not null and v_price <> v_list;
+    v_base    := coalesce(v_list, v_price);
+    -- The staff limit counts what's off the group price, not the group
+    -- discount itself (0138).
+    v_cap_base := v_base - v_group_each;
+    v_percent := case when v_cap_base > 0 then greatest(0, round((v_cap_base - v_unit) / v_cap_base * 100, 2)) else 0 end;
+    v_lines := v_lines || jsonb_build_array(jsonb_build_object(
+      'line_total',            v_line_total,
+      'taxable',               v_taxed,
+      'list_price',            v_list,
+      'price_changed',         v_changed,
+      'price_reason',          case when v_changed then nullif(trim(v_line->>'price_reason'), '') end,
+      'price_before_discount', v_price,
+      'line_discount_each',    v_line_each,
+      'ticket_discount_each',  v_ticket_each,
+      'unit_price',            v_unit,
+      'discount_reason',       case
+                                 when v_group is not null then v_group->>'reason'
+                                 when v_line_each > 0 then nullif(trim(v_line->>'discount_reason'), '')
+                               end,
+      'discount_percent',      v_percent,
+      'line_discount',         case when v_group is not null then (v_group->>'entered')::numeric
+                                    else nullif(nullif(v_line->>'discount', '')::numeric, 0) end,
+      'customer_group_id',     v_group->>'group_id',
+      'group_discount_each',   v_group_each));
+    v_subtotal    := v_subtotal + v_line_total;
+    v_discounts   := v_discounts + v_qty * (v_line_each + v_ticket_each);
+    v_max_percent := greatest(v_max_percent, v_percent);
+    if v_taxed then v_taxable := v_taxable + v_line_total; end if;
+  end loop;
+
+  v_tax := round(v_taxable * v_rate / 100.0, 2);
+  return jsonb_build_object(
+    'lines',                  v_lines,
+    'subtotal',               v_subtotal,
+    'taxable',                v_taxable,
+    'tax_rate',               v_rate,
+    'tax',                    v_tax,
+    'total',                  v_subtotal + v_tax,
+    'discount_total',         v_discounts,
+    'ticket_discount_reason', case when v_ticket is not null then nullif(trim(p_ticket->>'discount_reason'), '') end,
+    'max_discount_percent',   v_max_percent,
+    'staff_discount_cap',     coalesce(v_cap, 100),
+    'tax_exempt',             coalesce(p_tax_exempt, false)
+  );
+end;
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- quote_sale
+-- -----------------------------------------------------------------------------
+create or replace function quote_sale(p_lines jsonb, p_customer_id uuid, p_ticket jsonb DEFAULT NULL::jsonb, p_approval_id uuid DEFAULT NULL::uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_line        jsonb;
+  v_index       integer;
+  v_problems    jsonb := '[]'::jsonb;
+  v_problem     text;
+  v_product     uuid;
+  v_unit        uuid;
+  v_job         uuid;
+  v_gc          uuid;
+  v_qty         integer;
+  v_serialized  boolean;
+  v_unit_status text;
+  v_unit_prod   uuid;
+  v_job_status  text;
+  v_job_paid    uuid;
+  v_block       boolean;
+  v_short       record;
+  v_totals      jsonb;
+  v_exempt_id   text;
+begin
+  perform require_staff();
+  perform require_cents_each(p_lines, 'unit_price', 'Price');
+  if p_lines is null or jsonb_array_length(p_lines) = 0 then
+    raise exception 'A sale needs at least one line';
+  end if;
+  if p_customer_id is not null
+     and not exists (select 1 from customers where id = p_customer_id) then
+    raise exception 'Unknown customer_id %', p_customer_id;
+  end if;
+  v_exempt_id := customer_tax_exempt_id(p_customer_id);
+
+  for v_line, v_index in select value, ordinality - 1 from jsonb_array_elements(p_lines) with ordinality
+  loop
+    perform require_sale_line(v_line);
+  end loop;
+  v_totals := sale_totals(p_lines, sale_ticket_with_customer(p_ticket, p_customer_id), v_exempt_id is not null);
+
+  for v_line, v_index in select value, ordinality - 1 from jsonb_array_elements(p_lines) with ordinality
+  loop
+    v_product := nullif(v_line->>'product_id', '')::uuid;
+    v_unit    := nullif(v_line->>'product_unit_id', '')::uuid;
+    v_job     := nullif(v_line->>'string_job_id', '')::uuid;
+    v_gc      := nullif(v_line->>'gift_card_id', '')::uuid;
+    v_qty     := (v_line->>'qty')::integer;
+    v_problem := null;
+
+    if v_product is not null then
+      select is_serialized into v_serialized from products where id = v_product;
+      if v_serialized is null then
+        v_problem := 'This item is no longer in the catalog';
+      elsif v_serialized then
+        select status, product_id into v_unit_status, v_unit_prod from product_units where id = v_unit;
+        if v_unit is null then
+          v_problem := 'This item is tracked by unit: scan the unit being sold';
+        elsif v_qty <> 1 then
+          v_problem := 'Items tracked by unit sell one per line';
+        elsif v_unit_status is null then
+          v_problem := 'This unit is no longer on file';
+        elsif v_unit_prod <> v_product then
+          v_problem := 'This unit belongs to a different product';
+        elsif v_unit_status <> 'in_stock' then
+          v_problem := format('This unit is no longer in stock (%s)', replace(v_unit_status, '_', ' '));
+        end if;
+      end if;
+
+    elsif v_job is not null then
+      select status, paid_sale_id into v_job_status, v_job_paid from string_jobs where id = v_job;
+      if not found then
+        v_problem := 'This string job is no longer on file';
+      elsif v_qty <> 1 then
+        v_problem := 'A string job is charged once per line';
+      elsif v_job_status = 'cancelled' then
+        v_problem := 'This string job was cancelled';
+      elsif v_job_paid is not null then
+        v_problem := 'This string job is already paid';
+      elsif exists (select 1 from jsonb_array_elements(p_lines) with ordinality o(l, n)
+                     where n - 1 < v_index and nullif(l->>'string_job_id', '')::uuid = v_job) then
+        v_problem := 'This string job is on the ticket more than once';
+      end if;
+
+    elsif not exists (select 1 from gift_cards where id = v_gc) then
+      v_problem := 'This gift card is no longer on file';
+    end if;
+
+    if v_problem is not null then
+      v_problems := v_problems || jsonb_build_array(jsonb_build_object('line', v_index, 'message', v_problem));
+    end if;
+  end loop;
+
+  -- Overselling blocked: everything of one product on the ticket, against what's
+  -- on hand, reported on that product's first line.
+  select block_oversell into v_block from settings where id = true;
+  if v_block then
+    for v_short in
+      select t.product_id, min(t.n) - 1 as first_line, sum(t.qty) as wanted,
+             (select coalesce(sum(qty), 0) from inventory_txns i where i.product_id = t.product_id) as on_hand
+        from (select nullif(l->>'product_id', '')::uuid as product_id, (l->>'qty')::integer as qty, n
+                from jsonb_array_elements(p_lines) with ordinality o(l, n)) t
+        join products p on p.id = t.product_id and not p.is_serialized
+       group by t.product_id
+      having sum(t.qty) > (select coalesce(sum(qty), 0) from inventory_txns i where i.product_id = t.product_id)
+       order by min(t.n)
+    loop
+      v_problems := v_problems || jsonb_build_array(jsonb_build_object(
+        'line', v_short.first_line,
+        'message', format('Not enough stock: %s on hand, %s on this ticket', trim_scale(v_short.on_hand), v_short.wanted)));
+    end loop;
+  end if;
+
+  -- Ticket-wide: the staff limit.
+  v_problem := discount_approval_problem(v_totals, p_approval_id);
+  if v_problem is not null then
+    v_problems := v_problems || jsonb_build_array(jsonb_build_object('line', null, 'message', v_problem));
+  end if;
+
+  return v_totals || jsonb_build_object('problems', v_problems, 'tax_exempt_id', v_exempt_id);
+end;
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- record_sale
+-- -----------------------------------------------------------------------------
+create or replace function record_sale(p_lines jsonb, p_customer_id uuid, p_payments jsonb, p_note text, p_ticket jsonb DEFAULT NULL::jsonb, p_approval_id uuid DEFAULT NULL::uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_sale_id     uuid := gen_random_uuid();
+  v_line        jsonb;
+  v_pay         jsonb;
+  v_product     uuid;
+  v_unit        uuid;
+  v_serialized  boolean;
+  v_job         uuid;
+  v_job_status  text;
+  v_job_paid    uuid;
+  v_gc          uuid;
+  v_qty         integer;
+  v_price       numeric;
+  v_line_total  numeric;
+  v_index       integer;
+  v_totals      jsonb;
+  v_taxed       boolean;
+  v_priced      jsonb;
+  v_list        numeric;
+  v_reason      text;
+  v_subtotal    numeric;
+  v_total       numeric;
+  v_paid        numeric := 0;
+  v_method      text;
+  v_amount      numeric;
+  v_bal         numeric;
+  v_prev        numeric;
+  v_onhand      numeric;
+  v_count       integer;
+  v_rate        numeric;
+  v_block       boolean := false;
+  v_checks      boolean := false;
+  v_check_no    text;
+  v_tax         numeric;
+  v_unit_status text;
+  v_unit_prod   uuid;
+  v_unit_price  numeric;
+  v_line_each   numeric;
+  v_ticket_each numeric;
+  v_line_disc   numeric;
+  v_disc_reason text;
+  v_group_id    uuid;
+  v_ticket      numeric := nullif(nullif(p_ticket->>'discount', '')::numeric, 0);
+  v_problem     text;
+  v_approved_by uuid;
+  v_exempt_id   text;
+  v_credit      numeric;
+begin
+  perform require_cents_each(p_lines, 'unit_price', 'Price');
+  perform require_cents_each(p_payments, 'amount', 'Payment amount');
+  if p_lines is null or jsonb_array_length(p_lines) = 0 then
+    raise exception 'A sale needs at least one line';
+  end if;
+  if p_customer_id is not null
+     and not exists (select 1 from customers where id = p_customer_id) then
+    raise exception 'Unknown customer_id %', p_customer_id;
+  end if;
+
+  select block_oversell, accept_checks into v_block, v_checks from settings where id = true;
+
+  -- Lock everything whose balance or state this sale checks, in a fixed order,
+  -- so a concurrent sale waits here and then sees this sale's effects.
+  if v_block then
+    perform 1 from products
+     where id in (select nullif(l->>'product_id', '')::uuid from jsonb_array_elements(p_lines) l)
+     order by id for no key update;
+  end if;
+  perform 1 from product_units
+   where id in (select nullif(l->>'product_unit_id', '')::uuid from jsonb_array_elements(p_lines) l)
+   order by id for update;
+  perform 1 from string_jobs
+   where id in (select nullif(l->>'string_job_id', '')::uuid from jsonb_array_elements(p_lines) l)
+   order by id for update;
+  perform 1 from gift_cards
+   where id in (
+     select nullif(l->>'gift_card_id', '')::uuid from jsonb_array_elements(p_lines) l
+     union
+     select nullif(p->>'gift_card_id', '')::uuid from jsonb_array_elements(coalesce(p_payments, '[]'::jsonb)) p)
+   order by id for update;
+  if p_customer_id is not null and exists (
+       select 1 from jsonb_array_elements(coalesce(p_payments, '[]'::jsonb)) p
+       where p->>'method' = 'store_credit') then
+    perform 1 from customers where id = p_customer_id for update;
+  end if;
+  if p_approval_id is not null then
+    perform 1 from discount_approvals where id = p_approval_id for update;
+  end if;
+  -- Read after the locks above, like everything else this sale checks.
+  v_exempt_id := customer_tax_exempt_id(p_customer_id);
+
+  -- The totals, and which lines are taxed, come from sale_totals: the same
+  -- function quote_sale uses, so the total the register showed before payment
+  -- is the total this sale requires.
+  v_totals   := sale_totals(p_lines, sale_ticket_with_customer(p_ticket, p_customer_id), v_exempt_id is not null);
+  v_subtotal := (v_totals->>'subtotal')::numeric;
+  v_tax      := (v_totals->>'tax')::numeric;
+  v_rate     := (v_totals->>'tax_rate')::numeric;
+  v_total    := (v_totals->>'total')::numeric;
+
+  insert into sales (id, customer_id, subtotal, note, ticket_discount, ticket_discount_reason, tax_exempt_id)
+  values (v_sale_id, p_customer_id, 0, nullif(trim(p_note), ''),
+          v_ticket, v_totals->>'ticket_discount_reason', v_exempt_id);
+
+  for v_line, v_index in select value, ordinality - 1 from jsonb_array_elements(p_lines) with ordinality
+  loop
+    v_product := nullif(v_line->>'product_id', '')::uuid;
+    v_unit    := nullif(v_line->>'product_unit_id', '')::uuid;
+    v_job     := nullif(v_line->>'string_job_id', '')::uuid;
+    v_gc      := nullif(v_line->>'gift_card_id', '')::uuid;
+    v_qty     := (v_line->>'qty')::integer;
+    v_price   := (v_line->>'unit_price')::numeric;
+    v_priced  := v_totals->'lines'->v_index;
+    v_taxed   := (v_priced->>'taxable')::boolean;
+    v_list    := (v_priced->>'list_price')::numeric;
+    v_reason  := v_priced->>'price_reason';
+    -- The register sends the list price it showed (0105). If the catalog
+    -- price has moved since, a different price would be saved as a price
+    -- change nobody made: refuse, so the register shows the new price.
+    if (v_line->>'list_price') is not null
+       and (v_line->>'list_price')::numeric is distinct from v_list then
+      raise exception 'A price changed in the catalog while this ticket was open: check the ticket and take payment again'
+        using errcode = 'P0001', hint = 'price_moved';
+    end if;
+    v_unit_price  := (v_priced->>'unit_price')::numeric;
+    v_line_each   := nullif((v_priced->>'line_discount_each')::numeric, 0);
+    v_ticket_each := nullif((v_priced->>'ticket_discount_each')::numeric, 0);
+    v_line_disc   := nullif(nullif(v_priced->>'line_discount', '')::numeric, 0);
+    v_disc_reason := v_priced->>'discount_reason';
+    v_group_id    := nullif(v_priced->>'customer_group_id', '')::uuid;
+
+    perform require_sale_line(v_line);
+
+    v_line_total := v_qty * v_unit_price;
+
+    if v_product is not null then
+      select is_serialized into v_serialized from products where id = v_product;
+      if v_serialized is null then
+        raise exception 'Unknown product_id % in sale line', v_product;
+      end if;
+
+      if v_serialized then
+        -- Serialized: sell one specific physical unit; no stock ledger txn.
+        if v_unit is null then
+          raise exception 'Product % is serialized; a product_unit_id is required', v_product;
+        end if;
+        if v_qty <> 1 then
+          raise exception 'Serialized items sell one unit per line (qty must be 1)';
+        end if;
+        select status, product_id into v_unit_status, v_unit_prod
+          from product_units where id = v_unit;
+        if v_unit_status is null then raise exception 'Unknown product_unit_id %', v_unit; end if;
+        if v_unit_prod <> v_product then raise exception 'Unit % does not belong to product %', v_unit, v_product; end if;
+        if v_unit_status <> 'in_stock' then raise exception 'Unit % is not in stock (status %)', v_unit, v_unit_status; end if;
+
+        insert into sale_lines (sale_id, product_id, product_unit_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason,
+                              customer_group_id)
+        values (v_sale_id, v_product, v_unit, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason,
+              v_group_id);
+        update product_units
+           set status = 'sold', sale_id = v_sale_id, customer_id = p_customer_id, updated_at = now()
+         where id = v_unit;
+      else
+        -- Fungible: quantity ledger, optional oversell block.
+        if v_block then
+          select coalesce(sum(qty), 0) into v_onhand from inventory_txns where product_id = v_product;
+          if v_onhand < v_qty then
+            raise exception 'Not enough stock for product % (% on hand, % requested)', v_product, v_onhand, v_qty;
+          end if;
+        end if;
+        insert into sale_lines (sale_id, product_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason,
+                              customer_group_id)
+        values (v_sale_id, v_product, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason,
+              v_group_id);
+        insert into inventory_txns (txn_type, product_id, qty, sale_id) values ('sell', v_product, -v_qty, v_sale_id);
+      end if;
+
+    elsif v_job is not null then
+      if v_qty <> 1 then
+        raise exception 'A string job is charged once per line (qty must be 1)';
+      end if;
+      select status, paid_sale_id into v_job_status, v_job_paid from string_jobs where id = v_job;
+      if not found then
+        raise exception 'Unknown string_job_id % in sale line', v_job;
+      end if;
+      if v_job_status = 'cancelled' then
+        raise exception 'String job % was cancelled and can''t be charged', v_job;
+      end if;
+      if v_job_paid = v_sale_id then
+        raise exception 'String job % is on this ticket more than once', v_job;
+      end if;
+      if v_job_paid is not null then
+        raise exception 'String job % is already paid (sale %)', v_job, v_job_paid;
+      end if;
+      insert into sale_lines (sale_id, string_job_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason,
+                              customer_group_id)
+      values (v_sale_id, v_job, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason,
+              v_group_id);
+      -- The job's price becomes what was actually charged (a register discount
+      -- sticks); the line keeps the job's price before the sale as its list price.
+      update string_jobs set paid_sale_id = v_sale_id, price = v_unit_price where id = v_job;
+
+    else
+      if not exists (select 1 from gift_cards where id = v_gc) then
+        raise exception 'Unknown gift_card_id % in sale line', v_gc;
+      end if;
+      select coalesce(sum(amount), 0) into v_prev from gift_card_txns where gift_card_id = v_gc;
+      insert into sale_lines (sale_id, gift_card_id, qty, unit_price, taxable) values (v_sale_id, v_gc, v_qty, v_price, v_taxed);
+      insert into gift_card_txns (gift_card_id, amount, reason, sale_id) values (v_gc, v_line_total, 'load', v_sale_id);
+      if v_prev <= 0 then update gift_cards set customer_id = p_customer_id where id = v_gc; end if;
+    end if;
+  end loop;
+
+  -- Discounts, checked after each line's own rules: anything over the staff
+  -- limit needs an admin (signed in, or their approval, used up by this sale).
+  v_problem := discount_approval_problem(v_totals, p_approval_id);
+  if v_problem is not null then
+    raise exception '%', v_problem;
+  end if;
+  if (v_totals->>'max_discount_percent')::numeric > (v_totals->>'staff_discount_cap')::numeric then
+    if is_admin() then
+      v_approved_by := auth.uid();
+    else
+      select approved_by into v_approved_by from discount_approvals where id = p_approval_id;
+      update discount_approvals set sale_id = v_sale_id where id = p_approval_id;
+    end if;
+    update sales set discount_approved_by = v_approved_by where id = v_sale_id;
+  end if;
+
+  -- In an exchange (record_exchange, 0077) the returned items' credit pays
+  -- first, as an 'exchange' payment; the payments cover the rest.
+  v_credit := nullif(current_setting('acestock.exchange_credit', true), '')::numeric;
+  if v_credit is not null and v_credit > 0 then
+    if v_credit > v_total + 0.005 then
+      raise exception 'The return ($%) is more than the new items ($%): give the difference back on the return',
+        to_char(v_credit, 'FM999999990.00'), to_char(v_total, 'FM999999990.00');
+    end if;
+    insert into sale_payments (sale_id, method, amount) values (v_sale_id, 'exchange', v_credit);
+    v_paid := v_credit;
+  end if;
+
+  if p_payments is not null then
+    for v_pay in select * from jsonb_array_elements(p_payments)
+    loop
+      v_method := v_pay->>'method';
+      v_amount := (v_pay->>'amount')::numeric;
+      v_gc     := nullif(v_pay->>'gift_card_id', '')::uuid;
+
+      if v_amount is null or v_amount <= 0 then raise exception 'Payment amount must be positive'; end if;
+      if v_method not in ('cash', 'credit', 'gift_card', 'store_credit', 'check') then raise exception 'Invalid payment method "%"', v_method; end if;
+
+      if v_method = 'gift_card' then
+        if v_gc is null then raise exception 'Gift card payment needs a gift_card_id'; end if;
+        select coalesce(sum(amount), 0) into v_bal from gift_card_txns where gift_card_id = v_gc;
+        if v_bal < v_amount then raise exception 'Gift card balance % is less than %', v_bal, v_amount; end if;
+        insert into gift_card_txns (gift_card_id, amount, reason, sale_id) values (v_gc, -v_amount, 'redeem', v_sale_id);
+        insert into sale_payments (sale_id, method, amount, gift_card_id) values (v_sale_id, 'gift_card', v_amount, v_gc);
+        select coalesce(sum(amount), 0) into v_bal from gift_card_txns where gift_card_id = v_gc;
+        if v_bal <= 0 then update gift_cards set customer_id = null where id = v_gc; end if;
+      elsif v_method = 'check' then
+        if not coalesce(v_checks, false) then
+          raise exception 'This shop doesn''t take checks: turn them on in Settings first';
+        end if;
+        v_check_no := require_check_number(v_pay->>'check_number');
+        insert into sale_payments (sale_id, method, amount, check_number) values (v_sale_id, 'check', v_amount, v_check_no);
+      elsif v_method = 'store_credit' then
+        if p_customer_id is null then raise exception 'Store credit needs a customer on the sale'; end if;
+        select coalesce(sum(amount), 0) into v_bal from store_credit_txns where customer_id = p_customer_id;
+        if v_bal < v_amount then raise exception 'Store credit balance % is less than %', v_bal, v_amount; end if;
+        insert into store_credit_txns (customer_id, amount, reason, sale_id) values (p_customer_id, -v_amount, 'redeem', v_sale_id);
+        insert into sale_payments (sale_id, method, amount) values (v_sale_id, 'store_credit', v_amount);
+      else
+        insert into sale_payments (sale_id, method, amount) values (v_sale_id, v_method, v_amount);
+      end if;
+
+      v_paid := v_paid + v_amount;
+    end loop;
+  end if;
+
+  if abs(v_paid - v_total) > 0.005 then
+    raise exception 'Payments ($%) must equal the sale total ($%). The total may have changed: go back and check the ticket.',
+      to_char(v_paid, 'FM999999990.00'), to_char(v_total, 'FM999999990.00');
+  end if;
+
+  select count(*) into v_count from sale_payments where sale_id = v_sale_id;
+  update sales
+     set subtotal = v_subtotal,
+         tax = v_tax,
+         tax_rate = v_rate,
+         payment_method = case
+           when v_count = 0 then null
+           when v_count = 1 then (select method from sale_payments where sale_id = v_sale_id limit 1)
+           else 'split'
+         end
+   where id = v_sale_id;
+
+  return v_sale_id;
+end;
+$function$;
+
+revoke all on function sale_totals(jsonb, jsonb, boolean) from public, anon, authenticated;
+revoke all on function quote_sale(jsonb, uuid, jsonb, uuid) from public, anon;
+grant execute on function quote_sale(jsonb, uuid, jsonb, uuid) to authenticated;
+revoke all on function record_sale(jsonb, uuid, jsonb, text, jsonb, uuid) from public, anon;
+grant execute on function record_sale(jsonb, uuid, jsonb, text, jsonb, uuid) to authenticated;
+
+-- >>> supabase/migrations/0139_customer_experience_review_fixes.sql
+-- =============================================================================
+-- 0139_customer_experience_review_fixes.sql — Phase 6B code review fixes
+-- (AceStock)
+--
+-- 1. Group prices and the staff limit (review #1). The group's cut came off
+--    the typed price, and the limit was measured off the list price less that
+--    cut: typing a higher price made the cut bigger and the limit blind, so a
+--    100% ticket discount went through without an admin. Now the cut comes off
+--    the catalog price (never more than the line), and the limit measures what
+--    staff took off the catalog price with the group's cut added back.
+-- 2. Ready messages with links off (#5). Leaving out the {status_link} line
+--    emptied a one-line text or subject. Now, if leaving the line out would
+--    leave nothing, only the placeholder is taken out; an empty message is
+--    never queued and an empty subject gets a plain one.
+-- 3. Status links (#10):
+--    • a cancelled job's link runs from cancelled_at, else entered_at (not
+--      updated_at, which any later edit, and 0135's backfill, moved);
+--    • the balance shown is at the customer's best group labour price, as the
+--      register would charge it;
+--    • a token typed into a new job by a signed-in user is replaced with a
+--      fresh one;
+--    • the shop's address may end in /status (not doubled), and its http(s)
+--      check ignores case.
+-- Otherwise as group_line_price, sale_totals 0138; ready_template,
+-- queue_job_ready, job_status_link, job_status_for_link 0135.
+-- Re-runnable.
+-- =============================================================================
+
+alter table settings drop constraint if exists ck_settings_status_link;
+alter table settings add constraint ck_settings_status_link check (
+  (status_link_base_url is null
+   or (status_link_base_url ~* '^https?://[^\s/?#]+(/[^\s?#]*)?$'
+       and char_length(status_link_base_url) <= 200))
+  and status_link_days between 1 and 365
+);
+
+-- A new job always gets its own token, whatever a signed-in caller sent.
+create or replace function set_new_job_status_token()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if current_user in ('authenticated', 'anon') then
+    new.status_token := new_status_token();
+  end if;
+  return new;
+end;
+$$;
+revoke all on function set_new_job_status_token() from public, anon, authenticated;
+drop trigger if exists trg_new_job_status_token on string_jobs;
+create trigger trg_new_job_status_token before insert on string_jobs
+  for each row execute function set_new_job_status_token();
+
+-- -----------------------------------------------------------------------------
+-- group_line_price
+-- -----------------------------------------------------------------------------
+create or replace function group_line_price(p_line jsonb, p_customer_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_group_id uuid := nullif(p_line->>'group_id', '')::uuid;
+  v_group    customer_groups%rowtype;
+  v_price    numeric;
+  v_labor    numeric;
+  v_list     numeric;
+  v_each     numeric;
+  v_entered  numeric;
+begin
+  if v_group_id is null then
+    return null;
+  end if;
+  if nullif(p_line->>'gift_card_id', '') is not null then
+    raise exception 'A gift card sale can''t have a group price';
+  end if;
+  select * into v_group from customer_groups where id = v_group_id;
+  if not found then
+    raise exception 'That group is no longer on file: take the group price off and try again';
+  end if;
+  if not v_group.is_active then
+    raise exception '% is no longer active: take the group price off and try again', v_group.name;
+  end if;
+  if p_customer_id is null
+     or not exists (select 1 from customer_group_members m
+                     where m.group_id = v_group_id and m.customer_id = p_customer_id) then
+    raise exception 'The customer on this ticket isn''t in %: take the group price off and try again', v_group.name;
+  end if;
+
+  v_price := (p_line->>'unit_price')::numeric;
+  if nullif(p_line->>'product_id', '') is not null then
+    -- Off the catalog price, never the typed one, so typing a higher price
+    -- can't make the group take more off (0139); and never more than the line.
+    select sell_price into v_list from products where id = nullif(p_line->>'product_id', '')::uuid;
+    v_entered := v_group.product_discount_percent / 100;
+    v_each := least(v_price, discount_each(coalesce(v_list, v_price), v_entered));
+    if v_each <> discount_each(coalesce(v_list, v_price), v_entered) then
+      v_entered := case when v_each > 1 then v_each when v_price > 0 then round(v_each / v_price, 4) end;
+    end if;
+  elsif nullif(p_line->>'string_job_id', '') is not null and v_group.stringing_labor_price is not null then
+    select labor_price into v_labor from string_jobs where id = nullif(p_line->>'string_job_id', '')::uuid;
+    v_each := least(v_price, greatest(0, coalesce(v_labor, 0) - v_group.stringing_labor_price));
+    v_entered := case when v_each > 1 then v_each when v_price > 0 then round(v_each / v_price, 4) end;
+  else
+    v_each := 0;
+  end if;
+  if v_each <= 0 then
+    return null;
+  end if;
+  if coalesce(nullif(p_line->>'discount', '')::numeric, 0) <> 0 then
+    raise exception 'A line with a group price can''t take another line discount: take the group price off, or use a ticket discount';
+  end if;
+  return jsonb_build_object('group_id', v_group.id, 'each', v_each, 'entered', v_entered,
+                            'reason', 'Group: ' || v_group.name);
+end;
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- sale_totals
+-- -----------------------------------------------------------------------------
+create or replace function sale_totals(p_lines jsonb, p_ticket jsonb DEFAULT NULL::jsonb, p_tax_exempt boolean DEFAULT false)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_rate        numeric;
+  v_tax_string  boolean;
+  v_cap         numeric;
+  v_line        jsonb;
+  v_qty         integer;
+  v_price       numeric;
+  v_line_each   numeric;
+  v_ticket_each numeric;
+  v_unit        numeric;
+  v_line_total  numeric;
+  v_taxed       boolean;
+  v_list        numeric;
+  v_changed     boolean;
+  v_eligible    boolean;
+  v_base        numeric;
+  v_percent     numeric;
+  v_ticket      numeric := nullif(nullif(p_ticket->>'discount', '')::numeric, 0);
+  v_ticket_dollars boolean := false;
+  v_after_line  numeric := 0;
+  v_lines       jsonb := '[]'::jsonb;
+  v_subtotal    numeric := 0;
+  v_taxable     numeric := 0;
+  v_discounts   numeric := 0;
+  v_max_percent numeric := 0;
+  v_tax         numeric;
+  -- Group pricing (0138): the ticket's customer, as the caller passed it.
+  v_customer    uuid := nullif(p_ticket->>'customer_id', '')::uuid;
+  v_group       jsonb;
+  v_group_each  numeric;
+begin
+  select tax_rate, tax_stringing, staff_discount_cap into v_rate, v_tax_string, v_cap from settings where id = true;
+  -- A tax-exempt customer pays no tax on anything.
+  v_rate       := case when coalesce(p_tax_exempt, false) then 0 else coalesce(v_rate, 0) end;
+  v_tax_string := coalesce(v_tax_string, false);
+
+  -- What the eligible items cost after their line discounts: the base a
+  -- dollar ticket discount is spread over.
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb))
+  loop
+    v_group := group_line_price(v_line, v_customer);
+    if nullif(v_line->>'gift_card_id', '') is null then
+      v_price := (v_line->>'unit_price')::numeric;
+      v_after_line := v_after_line
+        + (v_line->>'qty')::integer * (v_price - coalesce((v_group->>'each')::numeric,
+                                                          discount_each(v_price, nullif(v_line->>'discount', '')::numeric)));
+    elsif coalesce(nullif(v_line->>'discount', '')::numeric, 0) <> 0 then
+      raise exception 'A gift card sale can''t be discounted';
+    end if;
+  end loop;
+
+  if v_ticket is not null and v_ticket > 1 then
+    if v_ticket <> round(v_ticket, 2) then
+      raise exception 'A dollar discount must be in whole cents';
+    end if;
+    if v_ticket > v_after_line then
+      raise exception 'A $% ticket discount is more than the $% of items it applies to',
+        to_char(v_ticket, 'FM999999990.00'), to_char(v_after_line, 'FM999999990.00');
+    end if;
+    v_ticket_dollars := true;
+  elsif v_ticket is not null and v_ticket < 0 then
+    raise exception 'A discount can''t be negative';
+  end if;
+
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb)) with ordinality order by ordinality
+  loop
+    v_qty      := (v_line->>'qty')::integer;
+    v_price    := (v_line->>'unit_price')::numeric;
+    v_eligible := nullif(v_line->>'gift_card_id', '') is null;
+    v_line_each   := 0;
+    v_ticket_each := 0;
+    v_group       := group_line_price(v_line, v_customer);
+    v_group_each  := coalesce((v_group->>'each')::numeric, 0);
+    if v_eligible then
+      v_line_each := coalesce((v_group->>'each')::numeric, discount_each(v_price, nullif(v_line->>'discount', '')::numeric));
+      v_ticket_each := case
+        when v_ticket is null then 0
+        -- Multiply before dividing, so an exact half cent rounds up as it should.
+        when v_ticket_dollars then round((v_price - v_line_each) * v_ticket / v_after_line, 2)
+        else discount_each(v_price - v_line_each, v_ticket)
+      end;
+    end if;
+    v_unit       := v_price - v_line_each - v_ticket_each;
+    v_line_total := v_qty * v_unit;
+    v_taxed := case
+      when nullif(v_line->>'product_id', '') is not null then true
+      when nullif(v_line->>'string_job_id', '') is not null then v_tax_string
+      else false
+    end;
+    v_list := case
+      when nullif(v_line->>'product_id', '') is not null then
+        (select sell_price from products where id = nullif(v_line->>'product_id', '')::uuid)
+      when nullif(v_line->>'string_job_id', '') is not null then
+        (select price from string_jobs where id = nullif(v_line->>'string_job_id', '')::uuid)
+    end;
+    v_changed := v_list is not null and v_price <> v_list;
+    v_base    := coalesce(v_list, v_price);
+    -- The staff limit counts what staff took off the catalog price: the
+    -- group's own discount is added back before measuring (0139).
+    v_percent := case when v_base > 0
+                      then greatest(0, round((v_base - (v_unit + v_group_each)) / v_base * 100, 2))
+                      else 0 end;
+    v_lines := v_lines || jsonb_build_array(jsonb_build_object(
+      'line_total',            v_line_total,
+      'taxable',               v_taxed,
+      'list_price',            v_list,
+      'price_changed',         v_changed,
+      'price_reason',          case when v_changed then nullif(trim(v_line->>'price_reason'), '') end,
+      'price_before_discount', v_price,
+      'line_discount_each',    v_line_each,
+      'ticket_discount_each',  v_ticket_each,
+      'unit_price',            v_unit,
+      'discount_reason',       case
+                                 when v_group is not null then v_group->>'reason'
+                                 when v_line_each > 0 then nullif(trim(v_line->>'discount_reason'), '')
+                               end,
+      'discount_percent',      v_percent,
+      'line_discount',         case when v_group is not null then (v_group->>'entered')::numeric
+                                    else nullif(nullif(v_line->>'discount', '')::numeric, 0) end,
+      'customer_group_id',     v_group->>'group_id',
+      'group_discount_each',   v_group_each));
+    v_subtotal    := v_subtotal + v_line_total;
+    v_discounts   := v_discounts + v_qty * (v_line_each + v_ticket_each);
+    v_max_percent := greatest(v_max_percent, v_percent);
+    if v_taxed then v_taxable := v_taxable + v_line_total; end if;
+  end loop;
+
+  v_tax := round(v_taxable * v_rate / 100.0, 2);
+  return jsonb_build_object(
+    'lines',                  v_lines,
+    'subtotal',               v_subtotal,
+    'taxable',                v_taxable,
+    'tax_rate',               v_rate,
+    'tax',                    v_tax,
+    'total',                  v_subtotal + v_tax,
+    'discount_total',         v_discounts,
+    'ticket_discount_reason', case when v_ticket is not null then nullif(trim(p_ticket->>'discount_reason'), '') end,
+    'max_discount_percent',   v_max_percent,
+    'staff_discount_cap',     coalesce(v_cap, 100),
+    'tax_exempt',             coalesce(p_tax_exempt, false)
+  );
+end;
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- ready_template
+-- -----------------------------------------------------------------------------
+create or replace function ready_template(p_template text, p_link text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+  select case
+    when nullif(p_link, '') is not null then coalesce(p_template, '')
+    -- Lines with the link are left out; if that leaves nothing (a one-line
+    -- text or subject), only the placeholder is taken out (0139).
+    when btrim(regexp_replace(coalesce(p_template, ''), '[^\n]*\{status_link\}[^\n]*(\n|$)', '', 'g')) <> ''
+      then regexp_replace(coalesce(p_template, ''), '[^\n]*\{status_link\}[^\n]*(\n|$)', '', 'g')
+    else btrim(replace(coalesce(p_template, ''), '{status_link}', ''))
+  end
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- queue_job_ready
+-- -----------------------------------------------------------------------------
+create or replace function queue_job_ready()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_customer customers%rowtype;
+  v_values   jsonb;
+  v_settings settings%rowtype;
+  v_link     text;
+  v_subject  text;
+  v_body     text;
+begin
+  if new.status <> 'complete' or old.status = 'complete' then
+    return null;
+  end if;
+  select c.* into v_customer
+    from customer_rackets r join customers c on c.id = r.customer_id
+   where r.id = new.customer_racket_id;
+  if not found or not v_customer.is_active then
+    return null;
+  end if;
+  select * into v_settings from settings where id;
+  v_values := job_ready_values(new.id);
+  v_link := v_values->>'status_link';
+
+  -- A message that comes out empty isn't queued; an empty subject gets a
+  -- plain one (0139).
+  if v_customer.email_opt_in and is_valid_email(v_customer.email) then
+    v_subject := coalesce(nullif(btrim(render_template(ready_template(v_settings.ready_email_subject, v_link), v_values)), ''),
+                          'Your racquet is ready');
+    v_body := render_template(ready_template(v_settings.ready_email_body, v_link), v_values);
+    if btrim(v_body) <> '' then
+      insert into notifications (kind, channel, customer_id, string_job_id, to_address, subject, body)
+      values ('job_ready', 'email', v_customer.id, new.id, btrim(v_customer.email), v_subject, v_body);
+    end if;
+  end if;
+  if v_customer.sms_opt_in and phone_e164(v_customer.phone_number) is not null then
+    v_body := render_template(ready_template(v_settings.ready_sms_body, v_link), v_values);
+    if btrim(v_body) <> '' then
+      insert into notifications (kind, channel, customer_id, string_job_id, to_address, body)
+      values ('job_ready', 'sms', v_customer.id, new.id, phone_e164(v_customer.phone_number), v_body);
+    end if;
+  end if;
+  return null;
+end;
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- job_status_link
+-- -----------------------------------------------------------------------------
+create or replace function job_status_link(p_token text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+  -- An address typed with /status on the end isn't doubled (0139).
+  select regexp_replace(rtrim(btrim(s.status_link_base_url), '/'), '/status$', '', 'i') || '/status/' || p_token
+    from settings s
+   where s.id and nullif(btrim(s.status_link_base_url), '') is not null
+$function$;
+
+-- -----------------------------------------------------------------------------
+-- job_status_for_link
+-- -----------------------------------------------------------------------------
+create or replace function job_status_for_link(p_token text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_job      string_jobs%rowtype;
+  v_customer customers%rowtype;
+  v_racket   customer_rackets%rowtype;
+  v_settings settings%rowtype;
+  v_closed   timestamptz;
+  v_open     boolean;
+  v_group_cut numeric;
+  v_balance  numeric;
+begin
+  if p_token is null or p_token !~ '^[A-Za-z0-9_-]{22}$' then
+    return null;
+  end if;
+  select * into v_settings from settings where id;
+  if nullif(btrim(v_settings.status_link_base_url), '') is null then
+    return null;
+  end if;
+  select * into v_job from string_jobs where status_token = p_token;
+  if not found then
+    return null;
+  end if;
+  v_closed := case v_job.status
+                when 'delivered' then v_job.delivered_at
+                -- Not updated_at: any later edit would keep the link alive (0139).
+                when 'cancelled' then coalesce(v_job.cancelled_at, v_job.refunded_at, v_job.entered_at)
+              end;
+  if v_closed is not null and v_closed < now() - make_interval(days => v_settings.status_link_days) then
+    return null;
+  end if;
+  select * into v_racket from customer_rackets where id = v_job.customer_racket_id;
+  select * into v_customer from customers where id = v_racket.customer_id;
+  v_open := v_job.status <> 'cancelled' and v_job.paid_sale_id is null;
+  -- What's owed at the customer's best group labour price (0139), as the
+  -- register would charge it.
+  select max(greatest(0, coalesce(v_job.labor_price, 0) - g.stringing_labor_price)) into v_group_cut
+    from customer_group_members m join customer_groups g on g.id = m.group_id
+   where m.customer_id = v_customer.id and g.is_active and g.stringing_labor_price is not null;
+  v_balance := case when v_open then greatest(0, coalesce(v_job.price, 0) - least(coalesce(v_job.price, 0), coalesce(v_group_cut, 0)))
+                    else 0 end;
+
+  return jsonb_build_object(
+    'shop_name',     coalesce(nullif(btrim(v_settings.shop_name), ''), 'the shop'),
+    'shop_address',  nullif(btrim(v_settings.shop_address), ''),
+    'time_zone',     v_settings.time_zone,
+    'job_number',    'J' || v_job.job_number,
+    'first_name',    v_customer.first_name,
+    'racquet',       coalesce(nullif(btrim(concat_ws(' ', v_racket.brand, v_racket.model)), ''), 'Racquet'),
+    'status',        v_job.status,
+    'is_rush',       v_job.is_rush,
+    'promised_at',   v_job.promised_at,
+    'entered_at',    v_job.entered_at,
+    'completed_at',  v_job.completed_at,
+    'delivered_at',  v_job.delivered_at,
+    'mains',         jsonb_build_object(
+                       'string',            nullif(btrim(concat_ws(' ', v_job.main_brand, v_job.main_string)), ''),
+                       'tension',           v_job.main_tension,
+                       'customer_supplied', v_job.main_customer_supplied),
+    'crosses',       jsonb_build_object(
+                       'string',            nullif(btrim(concat_ws(' ', v_job.cross_brand, v_job.cross_string)), ''),
+                       'tension',           v_job.cross_tension,
+                       'customer_supplied', v_job.cross_customer_supplied),
+    'price',         v_job.price,
+    'paid',          v_job.paid_sale_id is not null,
+    'refunded',      v_job.refunded_at is not null,
+    'balance_due',   v_balance,
+    'plus_tax',      v_open and v_balance > 0 and coalesce(v_settings.tax_stringing, false)
+                       and v_settings.tax_rate > 0 and not coalesce(v_customer.tax_exempt, false));
+end;
+$function$;
+
+revoke all on function group_line_price(jsonb, uuid) from public, anon, authenticated;
+revoke all on function sale_totals(jsonb, jsonb, boolean) from public, anon, authenticated;
+revoke all on function ready_template(text, text) from public, anon;
+grant execute on function ready_template(text, text) to authenticated;
+revoke all on function queue_job_ready() from public, anon, authenticated;
+revoke all on function job_status_link(text) from public, anon;
+grant execute on function job_status_link(text) to authenticated;
+revoke all on function job_status_for_link(text) from public, anon, authenticated;
+grant execute on function job_status_for_link(text) to service_role;
+
 commit;
