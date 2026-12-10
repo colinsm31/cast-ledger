@@ -1,4 +1,4 @@
--- The guided setup checklist (0140).
+-- The guided setup checklist (0140; steps ticked by hand since 0141).
 begin;
 \ir helpers/setup.psql
 
@@ -19,7 +19,7 @@ select is((select array_agg(step) from shop_setup_status()),
           array['shop', 'tax', 'stringing', 'categories', 'staff', 'drawers', 'products'],
           'the steps come in order');
 select is((select count(*)::int from shop_setup_status() where done), 0, 'nothing is done in a new shop');
-select is((select count(*)::int from shop_setup_status() where skipped), 0, 'and nothing is skipped');
+select is((select count(*)::int from shop_setup_status() where checked), 0, 'and nothing is ticked off');
 
 -- Each step turns done from the shop's own data.
 select tests.clear_authentication();
@@ -36,17 +36,17 @@ select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
 select is((select done from shop_setup_status() where step = 'shop'), true, 'name and time zone: shop details done');
 select is((select done from shop_setup_status() where step = 'tax'), true, 'a tax rate: tax done');
 select is((select done from shop_setup_status() where step = 'stringing'), true, 'a labour price: stringing done');
-select is((select done from shop_setup_status() where step = 'categories'), true, 'a category: categories done');
+select is((select done from shop_setup_status() where step = 'categories'), false, 'a category alone doesn''t finish the review (0141)');
 select is((select done from shop_setup_status() where step = 'staff'), true, 'a second account: staff done');
 select is((select done from shop_setup_status() where step = 'drawers'), false, 'a drawer out of use doesn''t count');
 select is((select done from shop_setup_status() where step = 'products'), false, 'no products yet');
 
--- Skipping a step and finishing are plain admin settings.
-select lives_ok($$ update settings set setup_skipped_steps = array['drawers'], setup_finished_at = now() where id $$,
-                'an admin skips a step and finishes setup');
-select is((select skipped from shop_setup_status() where step = 'drawers'), true, 'the skipped step shows as skipped');
-select throws_like($$ update settings set setup_skipped_steps = array['payroll'] where id $$,
-                   '%ck_settings_setup_skipped_steps%', 'only real steps can be skipped');
+-- Ticking a step off and finishing are plain admin settings.
+select lives_ok($$ update settings set setup_checked_steps = array['drawers'], setup_finished_at = now() where id $$,
+                'an admin ticks a step off and finishes setup');
+select is((select checked from shop_setup_status() where step = 'drawers'), true, 'the step shows as ticked off');
+select throws_like($$ update settings set setup_checked_steps = array['payroll'] where id $$,
+                   '%ck_settings_setup_checked_steps%', 'only real steps can be ticked off');
 
 -- Staff don't see the checklist, and can't finish it.
 select tests.authenticate_as('00000000-0000-0000-0000-0000000001a1');
