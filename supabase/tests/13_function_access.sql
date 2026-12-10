@@ -33,6 +33,8 @@ select is(
     'ensure_gift_card',
     -- answer only about the caller
     'is_admin', 'is_staff',
+    -- writes: calls require_staff() (0135)
+    'new_job_status_link',
     -- writes: calls require_staff() (0108)
     'open_drawer',
     -- writes: calls require_staff(), then admins only (0132)

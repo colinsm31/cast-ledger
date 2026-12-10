@@ -56,6 +56,13 @@ verify_jwt = true
 # them it runs in test mode and sends nothing.
 verify_jwt = true
 
+[functions.job-status]
+# What a customer's job status link shows (Phase 6B). Open to anyone: the page
+# it serves needs no sign-in. The function looks the link's token up with the
+# service role (job_status_for_link), which no visitor or signed-in user can
+# call, and answers only what the customer's page shows.
+verify_jwt = false
+
 [analytics]
 enabled = false
 
