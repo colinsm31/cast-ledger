@@ -98,6 +98,9 @@ cleanup() {
     delete from inventory_txns  where product_id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
                                                      '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}');
     delete from stock_counts    where note = '${RUN_TAG}';
+    delete from inventory_txns  where product_id in (select id from products where name = '${RUN_TAG}-import');
+    delete from products        where name = '${RUN_TAG}-import';
+    delete from import_batches  where source = '${RUN_TAG}';
     delete from discount_approvals where id = '${APPROVAL}';
     delete from held_tickets    where id = '${HELD}';
     delete from sale_payments   where sale_id in (select id from run_sales);
@@ -727,6 +730,20 @@ else
 fi
 psql_run -c "update stock_counts set status = 'cancelled', cancelled_at = now() where id = '${COUNT_5}'" >/dev/null
 fi
+
+# 35. The same import posted by two admins at once (0143): only one posts it,
+#     so its product and stock aren't brought in twice.
+IMPORT=$(new_id)
+psql_run <<SQL >/dev/null
+  insert into import_batches (id, source) values ('${IMPORT}', '${RUN_TAG}');
+  insert into import_rows (batch_id, row_no, kind, data) values
+    ('${IMPORT}', 1, 'product', jsonb_build_object('category', (select name from categories where id = '${CATEGORY}'),
+                                                   'name', '${RUN_TAG}-import', 'price', '5', 'qty', '4'));
+SQL
+n=$(race "select post_import('${IMPORT}')")
+check "one import posted twice at once" "$n" \
+  "$(psql_run -c "select count(*) || ' product(s), on hand ' || coalesce(max(s.on_hand), 0)
+    from products p join product_stock s on s.product_id = p.id where p.name = '${RUN_TAG}-import'")"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then

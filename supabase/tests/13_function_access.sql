@@ -39,6 +39,8 @@ select is(
     'new_job_status_link',
     -- writes: calls require_staff() (0108)
     'open_drawer',
+    -- writes: calls require_staff() via preview_import, then admins only (0143)
+    'post_import',
     -- writes: calls require_staff(), then admins only (0132)
     'post_stock_count',
     -- writes: calls require_staff(), then admins only (0142)
