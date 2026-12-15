@@ -34,7 +34,7 @@ insert into import_rows (batch_id, row_no, kind, data) values
   -- 2: the fixture string by UPC: new price, file stock ignored
   ('00000000-0000-0000-0000-00000000e101', 2, 'product',
    '{"category": "Strings", "name": "Whatever", "barcode": "012345678905", "price": "21.00", "qty": "4"}'),
-  -- 3: the fixture string again, nothing new
+  -- 3: the fixture string again, by name
   ('00000000-0000-0000-0000-00000000e101', 3, 'product',
    '{"category": "Strings", "name": "Test String 16", "brand": "TestBrand", "attributes": {"color": "Natural", "gauge": "16"}, "price": "20"}'),
   -- 4: same product as row 1
@@ -69,7 +69,7 @@ insert into import_rows (batch_id, row_no, kind, data) values
   ('00000000-0000-0000-0000-00000000e101', 16, 'product', '{"category": "Strings", "price": "1"}');
 
 select is(preview_import('00000000-0000-0000-0000-00000000e101'),
-          '{"new": 4, "update": 2, "skip": 1, "error": 9}'::jsonb, 'the preview totals each action');
+          '{"new": 4, "update": 2, "skip": 0, "error": 10}'::jsonb, 'the preview totals each action');
 
 create temp table r as select row_no, action, message, target_id from import_rows
  where batch_id = '00000000-0000-0000-0000-00000000e101';
@@ -79,7 +79,7 @@ select is((select action || ': ' || message from r where row_no = 2),
           'update: Update: price 20.00 → 21.00 · stock stays at 10 (file: 4); correct it with a stock count',
           'a UPC match updates the price and never adds stock already here');
 select is((select target_id from r where row_no = 2), '00000000-0000-0000-0000-0000000000b1'::uuid, '... and names the product');
-select is((select action from r where row_no = 3), 'skip', 'category + brand + name + fields match, nothing to change: skipped');
+select is((select message from r where row_no = 3), 'Same product as row 2', 'a row by name for a product an earlier row has by UPC');
 select is((select message from r where row_no = 4), 'Same product as row 1', 'the same product twice in one file is caught');
 select is((select message from r where row_no = 5), 'Not a number: price "about 3"', 'a price that isn''t a number');
 select is((select message from r where row_no = 6), 'Category "Pickleball" isn''t set up: choose one of yours or add it', 'an unknown category');
@@ -97,7 +97,7 @@ select is((select message from r where row_no = 14), 'Strings aren''t tracked on
 select is((select message from r where row_no = 15), 'Price and cost must be in whole cents', 'whole cents');
 select is((select message from r where row_no = 16), 'No product name', 'a name is needed');
 select is((select summary from import_batches where id = '00000000-0000-0000-0000-00000000e101'),
-          '{"new": 4, "update": 2, "skip": 1, "error": 9}'::jsonb, 'the totals are kept on the batch');
+          '{"new": 4, "update": 2, "skip": 0, "error": 10}'::jsonb, 'the totals are kept on the batch');
 
 -- A required field binds a new product only.
 insert into import_rows (batch_id, row_no, kind, data) values

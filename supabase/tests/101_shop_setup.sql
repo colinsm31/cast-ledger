@@ -9,7 +9,9 @@ select plan(17);
 delete from inventory_txns;
 delete from products;
 delete from attribute_defs;
+alter table categories disable trigger trg_guard_strings_category;  -- Strings stays in a real shop (0148)
 delete from categories;
+alter table categories enable trigger trg_guard_strings_category;
 delete from drawers;
 update profiles set role = 'pending' where id = '00000000-0000-0000-0000-0000000000a1';
 update settings set shop_name = null, time_zone = null, tax_rate = 0, stringing_labor = 0 where id;

@@ -48,6 +48,12 @@ select is((select message from r where row_no = 6), 'Racquet tag 012345678905 is
 select is((select message from r where row_no = 7), 'No name', 'a name is needed');
 select is((select action from r where row_no = 8), 'new', 'the product row still works');
 
+-- The same two customers, kept for a second file below (posting clears them).
+insert into import_batches (id, source) values ('00000000-0000-0000-0000-00000000e302', 'Generic CSV');
+insert into import_rows (batch_id, row_no, kind, data)
+select '00000000-0000-0000-0000-00000000e302', row_no, kind, data
+  from import_rows where batch_id = '00000000-0000-0000-0000-00000000e301' and row_no in (1, 2);
+
 select is(post_import('00000000-0000-0000-0000-00000000e301', true),
           '{"new": 2, "update": 1, "skip": 0, "error": 5}'::jsonb, 'posted, leaving the errors out');
 
@@ -75,10 +81,6 @@ select is((select model from customer_rackets where customer_id = '00000000-0000
           'their missing racquet is added');
 
 -- The same customers again change nothing.
-insert into import_batches (id, source) values ('00000000-0000-0000-0000-00000000e302', 'Generic CSV');
-insert into import_rows (batch_id, row_no, kind, data)
-select '00000000-0000-0000-0000-00000000e302', row_no, kind, data
-  from import_rows where batch_id = '00000000-0000-0000-0000-00000000e301' and row_no in (1, 2);
 select is(post_import('00000000-0000-0000-0000-00000000e302'), '{"new": 0, "update": 0, "skip": 2, "error": 0}'::jsonb,
           'the same customers again are skipped');
 select is((select balance from customer_store_credit s join customers c on c.id = s.customer_id where c.last_name = 'pgTAP'),

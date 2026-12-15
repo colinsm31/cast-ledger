@@ -741,9 +741,13 @@ psql_run <<SQL >/dev/null
                                                    'name', '${RUN_TAG}-import', 'price', '5', 'qty', '4'));
 SQL
 n=$(race "select post_import('${IMPORT}')")
-check "one import posted twice at once" "$n" \
-  "$(psql_run -c "select count(*) || ' product(s), on hand ' || coalesce(max(s.on_hand), 0)
-    from products p join product_stock s on s.product_id = p.id where p.name = '${RUN_TAG}-import'")"
+made=$(psql_run -c "select count(*) || ' product(s), on hand ' || trim_scale(coalesce(sum(s.on_hand), 0))
+  from products p join product_stock s on s.product_id = p.id where p.name = '${RUN_TAG}-import'")
+check "one import posted twice at once" "$n" "$made"
+if [[ "$made" != "1 product(s), on hand 4" ]]; then
+  echo "FAILED - one import posted twice at once: ${made}"
+  failures=$((failures + 1))
+fi
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
