@@ -13,20 +13,32 @@
 --
 -- Both columns are written like any other setting (admins only, through the
 -- settings row's existing policy). shop_setup_status() runs with the caller's
--- rights and answers admins only. Re-runnable.
+-- rights and answers admins only. Re-runnable, also after 0141 renamed the
+-- column and changed the function's answer (run 0141 again after it).
 -- =============================================================================
 
 alter table settings add column if not exists setup_finished_at timestamptz;
-alter table settings add column if not exists setup_skipped_steps text[] not null default '{}';
+comment on column settings.setup_finished_at is 'When an admin finished the setup checklist (6E); null = still offered on Home';
 
-alter table settings drop constraint if exists ck_settings_setup_skipped_steps;
-alter table settings add constraint ck_settings_setup_skipped_steps check (
-  setup_skipped_steps <@ array['shop', 'tax', 'stringing', 'categories', 'staff', 'drawers', 'products']::text[]);
+do $$
+begin
+  -- 0141 renames this column to setup_checked_steps; don't add it back.
+  if not exists (select 1 from information_schema.columns
+                  where table_schema = 'public' and table_name = 'settings'
+                    and column_name = 'setup_checked_steps') then
+    alter table settings add column if not exists setup_skipped_steps text[] not null default '{}';
+    alter table settings drop constraint if exists ck_settings_setup_skipped_steps;
+    alter table settings add constraint ck_settings_setup_skipped_steps check (
+      setup_skipped_steps <@ array['shop', 'tax', 'stringing', 'categories', 'staff', 'drawers', 'products']::text[]);
+    comment on column settings.setup_skipped_steps is 'Setup steps an admin marked as not needed (6E)';
+  end if;
+end;
+$$;
 
-comment on column settings.setup_finished_at   is 'When an admin finished the setup checklist (6E); null = still offered on Home';
-comment on column settings.setup_skipped_steps is 'Setup steps an admin marked as not needed (6E)';
+-- Its answer changes in 0141, so it's dropped rather than replaced.
+drop function if exists shop_setup_status();
 
-create or replace function shop_setup_status()
+create function shop_setup_status()
 returns table (step text, done boolean, skipped boolean)
 language plpgsql
 stable

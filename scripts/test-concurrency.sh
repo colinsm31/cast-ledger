@@ -32,7 +32,9 @@
 # two registers scanning the same product into a stock count (both count),
 # two registers starting a stock count at once (only one opens), a sale of a
 # counted product while the count is being posted (it mustn't wait), a scan
-# while the count is posted (refused), and a count posted twice at once.
+# while the count is posted (refused), and a count posted twice at once, one
+# import posted twice at once, and an import changing products a register is
+# selling (which must queue, not deadlock).
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -747,6 +749,34 @@ check "one import posted twice at once" "$n" "$made"
 if [[ "$made" != "1 product(s), on hand 4" ]]; then
   echo "FAILED - one import posted twice at once: ${made}"
   failures=$((failures + 1))
+fi
+
+# 36. An import changing two products while a register holds both, one after the
+#     other by id as a sale does (0149). The file lists them the other way
+#     round; without its locks taken up front, the two stop each other.
+IMPORT_2=$(new_id)
+read -r FIRST_ID SECOND_ID <<<"$(psql_run -F ' ' -c "select least(a, b), greatest(a, b) from (select gen_random_uuid() a, gen_random_uuid() b) x")"
+psql_run <<SQL >/dev/null
+  insert into products (id, category_id, brand, name, sell_price) values
+    ('${FIRST_ID}', '${CATEGORY}', 'First', '${RUN_TAG}-import', 5), ('${SECOND_ID}', '${CATEGORY}', 'Second', '${RUN_TAG}-import', 5);
+  insert into import_batches (id, source) values ('${IMPORT_2}', '${RUN_TAG}');
+  insert into import_rows (batch_id, row_no, kind, data)
+  select '${IMPORT_2}', v.row_no, 'product', jsonb_build_object('category', c.name, 'brand', v.brand, 'name', '${RUN_TAG}-import', 'price', '6')
+    from categories c, (values (1, 'Second'), (2, 'First')) v(row_no, brand) where c.id = '${CATEGORY}';
+  select preview_import('${IMPORT_2}');
+SQL
+psql_run -c "begin" -c "select 1 from products where id = '${FIRST_ID}' for no key update" -c "select pg_sleep(${HOLD_SECONDS})" \
+         -c "select 1 from products where id = '${SECOND_ID}' for no key update" -c "commit" >"$RACE_DIR/register" 2>&1 &
+REGISTER_PID=$!
+sleep 0.5
+psql_run -c "select post_import('${IMPORT_2}')" >"$RACE_DIR/import" 2>&1 || true
+wait "$REGISTER_PID" || true
+prices=$(psql_run -c "select string_agg(trim_scale(sell_price)::text, ', ') from products where id in ('${FIRST_ID}', '${SECOND_ID}')")
+if grep -qi "deadlock" "$RACE_DIR/register" "$RACE_DIR/import" || [[ "$prices" != "6, 6" ]]; then
+  echo "FAILED - an import and a register changing the same two products: prices ${prices}; $(cat "$RACE_DIR/register" "$RACE_DIR/import" | grep -i error | head -2)"
+  failures=$((failures + 1))
+else
+  echo "ok     - an import and a register changing the same two products (they queue; prices ${prices})"
 fi
 
 rm -rf "$RACE_DIR"
