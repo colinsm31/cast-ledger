@@ -33006,4 +33006,3577 @@ grant execute on function job_status_link(text) to authenticated;
 revoke all on function job_status_for_link(text) from public, anon, authenticated;
 grant execute on function job_status_for_link(text) to service_role;
 
+-- >>> supabase/migrations/0140_shop_setup.sql
+-- =============================================================================
+-- 0140_shop_setup.sql — the guided setup checklist (AceStock, Phase 6E)
+--
+-- Adds:
+--   1. settings.setup_finished_at — when an admin marked the shop's setup
+--      finished (the Home page stops offering the checklist); null = not yet.
+--   2. settings.setup_skipped_steps — steps an admin said don't apply (for
+--      example a shop with no sales tax, or one person running it alone).
+--   3. shop_setup_status() — one row per setup step, in order, saying whether
+--      it's done, worked out from the shop's real data rather than ticked by
+--      hand: shop details, tax, stringing price, categories, staff, cash
+--      drawers and products.
+--
+-- Both columns are written like any other setting (admins only, through the
+-- settings row's existing policy). shop_setup_status() runs with the caller's
+-- rights and answers admins only. Re-runnable, also after 0141 renamed the
+-- column and changed the function's answer (run 0141 again after it).
+-- =============================================================================
+
+alter table settings add column if not exists setup_finished_at timestamptz;
+comment on column settings.setup_finished_at is 'When an admin finished the setup checklist (6E); null = still offered on Home';
+
+do $$
+begin
+  -- 0141 renames this column to setup_checked_steps; don't add it back.
+  if not exists (select 1 from information_schema.columns
+                  where table_schema = 'public' and table_name = 'settings'
+                    and column_name = 'setup_checked_steps') then
+    alter table settings add column if not exists setup_skipped_steps text[] not null default '{}';
+    alter table settings drop constraint if exists ck_settings_setup_skipped_steps;
+    alter table settings add constraint ck_settings_setup_skipped_steps check (
+      setup_skipped_steps <@ array['shop', 'tax', 'stringing', 'categories', 'staff', 'drawers', 'products']::text[]);
+    comment on column settings.setup_skipped_steps is 'Setup steps an admin marked as not needed (6E)';
+  end if;
+end;
+$$;
+
+-- Its answer changes in 0141, so it's dropped rather than replaced.
+drop function if exists shop_setup_status();
+
+create function shop_setup_status()
+returns table (step text, done boolean, skipped boolean)
+language plpgsql
+stable
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  v_settings settings%rowtype;
+begin
+  if not is_admin() then
+    raise exception 'Only admins can see the shop setup checklist';
+  end if;
+  select * into v_settings from settings where id;
+
+  return query
+  with steps (sort_order, step, done) as (
+    values
+      (1, 'shop',
+          nullif(btrim(v_settings.shop_name), '') is not null
+          and v_settings.time_zone is not null),
+      (2, 'tax',        coalesce(v_settings.tax_rate, 0) > 0),
+      (3, 'stringing',  coalesce(v_settings.stringing_labor, 0) > 0),
+      (4, 'categories', exists (select 1 from categories)),
+      (5, 'staff',      (select count(*) from profiles where role in ('staff', 'admin')) > 1),
+      (6, 'drawers',    exists (select 1 from drawers where is_active)),
+      (7, 'products',   exists (select 1 from products))
+  )
+  select s.step, s.done, s.step = any (v_settings.setup_skipped_steps)
+    from steps s
+   order by s.sort_order;
+end;
+$$;
+
+comment on function shop_setup_status() is
+  'The setup checklist (6E): each step and whether it''s done or skipped. Admins only.';
+
+revoke all on function shop_setup_status() from public, anon;
+grant execute on function shop_setup_status() to authenticated;
+
+-- >>> supabase/migrations/0141_shop_setup_checked_steps.sql
+-- =============================================================================
+-- 0141_shop_setup_checked_steps.sql — steps ticked off by hand (AceStock, 6E)
+--
+-- 0140 let an admin "skip" a setup step that doesn't apply. Categories need
+-- the same tick for a different reason: every shop starts with the starter
+-- tennis categories (0008/0011), so "has a category" is always true and says
+-- nothing. The step is really "review the categories", which only a person can
+-- say is done. So:
+--   1. settings.setup_skipped_steps is renamed setup_checked_steps: steps an
+--      admin ticked off by hand (reviewed, or not needed here).
+--   2. shop_setup_status() returns `checked` instead of `skipped`, and the
+--      categories step is only done once it's ticked.
+-- Re-runnable.
+-- =============================================================================
+
+do $$
+begin
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'settings'
+                and column_name = 'setup_skipped_steps') then
+    alter table settings rename column setup_skipped_steps to setup_checked_steps;
+  end if;
+end;
+$$;
+
+alter table settings drop constraint if exists ck_settings_setup_skipped_steps;
+alter table settings drop constraint if exists ck_settings_setup_checked_steps;
+alter table settings add constraint ck_settings_setup_checked_steps check (
+  setup_checked_steps <@ array['shop', 'tax', 'stringing', 'categories', 'staff', 'drawers', 'products']::text[]);
+
+comment on column settings.setup_checked_steps is
+  'Setup steps an admin ticked off by hand: reviewed, or not needed in this shop (6E)';
+
+-- The return type changes (skipped -> checked), so drop and re-create.
+drop function if exists shop_setup_status();
+
+create function shop_setup_status()
+returns table (step text, done boolean, checked boolean)
+language plpgsql
+stable
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  v_settings settings%rowtype;
+begin
+  if not is_admin() then
+    raise exception 'Only admins can see the shop setup checklist';
+  end if;
+  select * into v_settings from settings where id;
+
+  return query
+  with steps (sort_order, step, done) as (
+    values
+      (1, 'shop',
+          nullif(btrim(v_settings.shop_name), '') is not null
+          and v_settings.time_zone is not null),
+      (2, 'tax',        coalesce(v_settings.tax_rate, 0) > 0),
+      (3, 'stringing',  coalesce(v_settings.stringing_labor, 0) > 0),
+      -- Every shop starts with categories, so only a person can say they're right.
+      (4, 'categories', false),
+      (5, 'staff',      (select count(*) from profiles where role in ('staff', 'admin')) > 1),
+      (6, 'drawers',    exists (select 1 from drawers where is_active)),
+      (7, 'products',   exists (select 1 from products))
+  )
+  select s.step, s.done, s.step = any (v_settings.setup_checked_steps)
+    from steps s
+   order by s.sort_order;
+end;
+$$;
+
+comment on function shop_setup_status() is
+  'The setup checklist (6E): each step, whether the shop''s data shows it done, and whether an admin ticked it off. Admins only.';
+
+revoke all on function shop_setup_status() from public, anon;
+grant execute on function shop_setup_status() to authenticated;
+
+-- >>> supabase/migrations/0142_import_batches.sql
+-- =============================================================================
+-- 0142_import_batches.sql — staged imports and their preview (AceStock, 6E)
+--
+-- A shop moving from another POS brings its catalog in from that system's CSV
+-- exports. The web app reads the file and applies the admin's column choices
+-- (which column is the price, which becomes a product field such as Grip
+-- size, which is left out); the database checks every row before anything
+-- changes. Adds:
+--   1. import_batches — one file being brought in, numbered IMP-1001…: where
+--      it came from, its status (staged → posted, or cancelled), the
+--      categories and fields the admin chose to add with it, and who did what
+--      when.
+--   2. import_rows — the file's rows after the column choices, each with what
+--      posting it would do: new, update, skip (already the same) or error,
+--      and why.
+--   3. import_mappings — the column choices saved per source and file layout,
+--      so the next file in the same layout opens with them set.
+--   4. preview_import(batch) — works out each row's action and message and
+--      returns the totals. Product rows match an existing product by UPC,
+--      then SKU, then category + brand + name + fields. Nothing is created
+--      here; 0143 posts.
+--   5. cancel_import(batch) — drops a staged batch (kept for the record).
+--
+-- Admins only, throughout. A row's values arrive as the file had them (text);
+-- they're checked here, never trusted. Re-runnable.
+-- =============================================================================
+
+create sequence if not exists import_batch_number_seq start with 1001;
+
+create table if not exists import_batches (
+  id              uuid primary key default gen_random_uuid(),
+  number          integer not null unique default nextval('import_batch_number_seq'),
+  source          text not null,
+  file_name       text,
+  status          text not null default 'staged' check (status in ('staged', 'posted', 'cancelled')),
+  -- [{"name": "Clothing", "serialized": false}, …]: categories posting adds.
+  new_categories  jsonb not null default '[]',
+  -- [{"category": "Racquets", "name": "head_size", "value_type": "number", "unit": "in²"}, …]
+  new_attributes  jsonb not null default '[]',
+  -- Totals by action once checked or posted: {"new": 3, "update": 1, "skip": 0, "error": 0}.
+  summary         jsonb,
+  created_by      uuid references profiles (id) default auth.uid(),
+  created_at      timestamptz not null default now(),
+  posted_by       uuid references profiles (id),
+  posted_at       timestamptz,
+  cancelled_by    uuid references profiles (id),
+  cancelled_at    timestamptz,
+  constraint ck_import_batches_source check (char_length(btrim(source)) between 1 and 60),
+  constraint ck_import_batches_file_name check (file_name is null or char_length(file_name) <= 200),
+  constraint ck_import_batches_new_categories check (jsonb_typeof(new_categories) = 'array'),
+  constraint ck_import_batches_new_attributes check (jsonb_typeof(new_attributes) = 'array')
+);
+alter sequence import_batch_number_seq owned by import_batches.number;
+comment on table import_batches is 'A file brought in from another system, numbered IMP-<number> (0142)';
+
+create table if not exists import_rows (
+  batch_id   uuid not null references import_batches (id) on delete cascade,
+  row_no     integer not null check (row_no >= 1),
+  kind       text not null check (kind in ('product')),
+  data       jsonb not null check (jsonb_typeof(data) = 'object'),
+  action     text check (action in ('new', 'update', 'skip', 'error')),
+  message    text,
+  target_id  uuid,
+  primary key (batch_id, row_no)
+);
+comment on table import_rows is 'An imported file''s rows after the column choices, with what posting each does (0142)';
+comment on column import_rows.target_id is 'The product (or customer) the row matched or created';
+
+create table if not exists import_mappings (
+  id           uuid primary key default gen_random_uuid(),
+  source       text not null,
+  headers_key  text not null,
+  mapping      jsonb not null check (jsonb_typeof(mapping) = 'object'),
+  updated_by   uuid references profiles (id) default auth.uid(),
+  updated_at   timestamptz not null default now(),
+  constraint ck_import_mappings_source check (char_length(btrim(source)) between 1 and 60),
+  constraint ck_import_mappings_headers_key check (char_length(headers_key) between 1 and 4000),
+  unique (source, headers_key)
+);
+comment on table import_mappings is 'Saved import column choices per source and file layout (0142)';
+
+drop trigger if exists trg_import_mappings_updated_at on import_mappings;
+create trigger trg_import_mappings_updated_at before update on import_mappings
+  for each row execute function set_updated_at();
+
+-- Access: admins only. Batches and rows are added directly (rows only while
+-- their batch is staged); their status and actions change only through the
+-- functions below.
+alter table import_batches  enable row level security;
+alter table import_rows     enable row level security;
+alter table import_mappings enable row level security;
+
+drop policy if exists import_batches_admin_read on import_batches;
+create policy import_batches_admin_read on import_batches for select to authenticated using (is_admin());
+drop policy if exists import_batches_admin_insert on import_batches;
+create policy import_batches_admin_insert on import_batches for insert to authenticated
+  with check (is_admin() and status = 'staged');
+
+drop policy if exists import_rows_admin_read on import_rows;
+create policy import_rows_admin_read on import_rows for select to authenticated using (is_admin());
+drop policy if exists import_rows_admin_insert on import_rows;
+create policy import_rows_admin_insert on import_rows for insert to authenticated
+  with check (is_admin() and exists (select 1 from import_batches b where b.id = batch_id and b.status = 'staged'));
+
+drop policy if exists import_mappings_admin_read on import_mappings;
+create policy import_mappings_admin_read on import_mappings for select to authenticated using (is_admin());
+drop policy if exists import_mappings_admin_insert on import_mappings;
+create policy import_mappings_admin_insert on import_mappings for insert to authenticated with check (is_admin());
+drop policy if exists import_mappings_admin_update on import_mappings;
+create policy import_mappings_admin_update on import_mappings for update to authenticated
+  using (is_admin()) with check (is_admin());
+drop policy if exists import_mappings_admin_delete on import_mappings;
+create policy import_mappings_admin_delete on import_mappings for delete to authenticated using (is_admin());
+
+revoke all on import_batches, import_rows, import_mappings from anon, authenticated;
+revoke all on sequence import_batch_number_seq from anon, authenticated;
+grant usage on sequence import_batch_number_seq to authenticated;
+grant select on import_batches, import_rows to authenticated;
+grant insert (id, source, file_name, new_categories, new_attributes) on import_batches to authenticated;
+grant insert (batch_id, row_no, kind, data) on import_rows to authenticated;
+grant select, delete on import_mappings to authenticated;
+grant insert (id, source, headers_key, mapping) on import_mappings to authenticated;
+grant update (mapping) on import_mappings to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on import_batches;
+create trigger trg_enforce_staff_writer before insert or update or delete on import_batches
+  for each statement execute function enforce_staff_writer();
+drop trigger if exists trg_enforce_staff_writer on import_rows;
+create trigger trg_enforce_staff_writer before insert or update or delete on import_rows
+  for each statement execute function enforce_staff_writer();
+drop trigger if exists trg_enforce_staff_writer on import_mappings;
+create trigger trg_enforce_staff_writer before insert or update or delete on import_mappings
+  for each statement execute function enforce_staff_writer();
+
+-- ---------------------------------------------------------------------------
+-- Reading a row's values. Internal helpers: not callable by signed-in users.
+-- ---------------------------------------------------------------------------
+
+-- A row's text value, trimmed; null when missing or blank.
+create or replace function import_text(p_value jsonb)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select nullif(btrim(p_value #>> '{}'), '');
+$$;
+
+-- A row's number: null when blank, NaN when it isn't a number. "$1,299.00"
+-- and "12.5" read as numbers; "about 3" doesn't.
+create or replace function import_number(p_value jsonb)
+returns numeric
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case
+           when import_text(p_value) is null then null
+           when replace(replace(import_text(p_value), '$', ''), ',', '') ~ '^-?[0-9]+(\.[0-9]+)?$'
+             then replace(replace(import_text(p_value), '$', ''), ',', '')::numeric
+           else 'NaN'::numeric
+         end;
+$$;
+
+-- The batch's category by name: an existing one, or one the batch adds.
+-- Returns its id (null if it's being added) and whether frames are tracked one by one.
+create or replace function import_category(p_batch import_batches, p_name text,
+                                           out category_id uuid, out serialized boolean, out is_known boolean)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+begin
+  is_known := false;
+  select c.id, c.serialized_default into category_id, serialized
+    from categories c where lower(c.name) = lower(p_name);
+  if category_id is not null then
+    is_known := true;
+    return;
+  end if;
+  select coalesce((n ->> 'serialized')::boolean, false) into serialized
+    from jsonb_array_elements(p_batch.new_categories) n
+   where lower(btrim(n ->> 'name')) = lower(p_name)
+   limit 1;
+  is_known := serialized is not null;
+end;
+$$;
+
+-- The field definitions a row may use in a category: the category's own and
+-- those the batch adds to it. {"grip_size": {"value_type": "enum", "required": true, "enum_values": [...]}, …}
+create or replace function import_category_fields(p_batch import_batches, p_category_id uuid, p_category_name text)
+returns jsonb
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(jsonb_object_agg(name, def), '{}')
+    from (
+      select a.name, jsonb_build_object('value_type', a.value_type, 'required', a.required,
+                                        'enum_values', coalesce(a.enum_values, '[]')) as def
+        from attribute_defs a
+       where a.category_id = p_category_id
+      union all
+      select n ->> 'name', jsonb_build_object('value_type', n ->> 'value_type', 'required', false,
+                                              'enum_values', '[]'::jsonb)
+        from jsonb_array_elements(p_batch.new_attributes) n
+       where lower(btrim(n ->> 'category')) = lower(p_category_name)
+         and not exists (select 1 from attribute_defs a
+                          where a.category_id = p_category_id and a.name = n ->> 'name')
+    ) d;
+$$;
+
+-- The existing product a row is: same UPC, else same SKU, else the same
+-- category, brand, name and fields.
+create or replace function import_product_match(p_category_id uuid, p_brand text, p_name text,
+                                                p_attributes jsonb, p_sku text, p_barcode text)
+returns uuid
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    (select p.id from products p
+      where p_barcode is not null and p.barcode is not null
+        and barcode_canonical(p.barcode) = barcode_canonical(p_barcode)
+      limit 1),
+    (select p.id from products p where p_sku is not null and p.sku = p_sku limit 1),
+    (select p.id from products p
+      where p.category_id = p_category_id
+        and lower(coalesce(p.brand, '')) = lower(coalesce(p_brand, ''))
+        and lower(p.name) = lower(p_name)
+        and p.attributes = p_attributes
+      order by p.created_at
+      limit 1));
+$$;
+
+-- What posting one product row would do, and why. Used by the preview and
+-- again, row by row, when posting (0143), so both always agree.
+--   data: category, brand, name, description, sku, barcode, price, cost, qty,
+--         reorder_point, vendor, vendor_sku, attributes {field: value},
+--         frame_barcode, frame_status ('in_stock' or 'demo').
+create or replace function import_check_product(p_batch import_batches, p_data jsonb,
+                                                out action text, out message text, out target_id uuid)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_notes       text[] := '{}';
+  v_cat_name    text := import_text(p_data -> 'category');
+  v_cat         record;
+  v_name        text := import_text(p_data -> 'name');
+  v_brand       text := import_text(p_data -> 'brand');
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor      text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     numeric := import_number(p_data -> 'reorder_point');
+  v_attrs       jsonb := coalesce(p_data -> 'attributes', '{}');
+  v_fields      jsonb;
+  v_key         text;
+  v_value       jsonb;
+  v_def         jsonb;
+  v_owner       text;
+  v_product     products%rowtype;
+  v_on_hand     numeric;
+  v_frames      integer;
+  v_unit        uuid;
+  v_changes     text[] := '{}';
+begin
+  -- Plain mistakes first: these rows can't be posted.
+  if v_cat_name is null then
+    action := 'error'; message := 'No category'; return;
+  end if;
+  select * into v_cat from import_category(p_batch, v_cat_name);
+  if not v_cat.is_known then
+    action := 'error';
+    message := format('Category "%s" isn''t set up: choose one of yours or add it', v_cat_name);
+    return;
+  end if;
+  if v_name is null then
+    action := 'error'; message := 'No product name'; return;
+  end if;
+  if char_length(v_name) > 200 or char_length(coalesce(v_brand, '')) > 100 then
+    action := 'error'; message := 'Name or brand is too long'; return;
+  end if;
+  if jsonb_typeof(v_attrs) <> 'object' then
+    action := 'error'; message := 'Fields aren''t readable'; return;
+  end if;
+  if v_price = 'NaN' or v_cost = 'NaN' or v_qty = 'NaN' or v_reorder = 'NaN' then
+    action := 'error';
+    message := 'Not a number: ' || concat_ws(', ',
+      case when v_price = 'NaN' then format('price "%s"', import_text(p_data -> 'price')) end,
+      case when v_cost = 'NaN' then format('cost "%s"', import_text(p_data -> 'cost')) end,
+      case when v_qty = 'NaN' then format('quantity "%s"', import_text(p_data -> 'qty')) end,
+      case when v_reorder = 'NaN' then format('reorder point "%s"', import_text(p_data -> 'reorder_point')) end);
+    return;
+  end if;
+  if v_price < 0 or v_cost < 0 or v_qty < 0 or v_reorder < 0 then
+    action := 'error'; message := 'Price, cost, quantity and reorder point can''t be below zero'; return;
+  end if;
+  if v_price <> round(v_price, 2) or v_cost <> round(v_cost, 2) then
+    action := 'error'; message := 'Price and cost must be in whole cents'; return;
+  end if;
+  if v_reorder <> trunc(v_reorder) then
+    action := 'error'; message := 'The reorder point must be a whole number'; return;
+  end if;
+  if v_cat.serialized and v_qty <> trunc(v_qty) then
+    action := 'error'; message := format('%s are counted one by one: the quantity must be a whole number', v_cat_name); return;
+  end if;
+  if not v_cat.serialized and v_qty * 2 <> trunc(v_qty * 2) then
+    action := 'error'; message := 'The quantity must be whole or a half'; return;
+  end if;
+  if v_frame is not null and not v_cat.serialized then
+    action := 'error'; message := format('%s aren''t tracked one by one, so they have no frame barcodes', v_cat_name); return;
+  end if;
+  if v_frame_status not in ('in_stock', 'demo') then
+    action := 'error'; message := 'A frame is either in stock or a demo'; return;
+  end if;
+  if v_vendor is not null and char_length(v_vendor) > 100 then
+    action := 'error'; message := 'The vendor name is too long'; return;
+  end if;
+  if v_vendor_sku is not null and char_length(v_vendor_sku) > 60 then
+    action := 'error'; message := 'The vendor SKU is too long'; return;
+  end if;
+
+  -- Every field must be one the category has (or the batch adds), with a
+  -- usable value; a new choice for a dropdown is added when posting.
+  v_fields := import_category_fields(p_batch, v_cat.category_id, v_cat_name);
+  for v_key, v_value in select * from jsonb_each(v_attrs) loop
+    v_def := v_fields -> v_key;
+    if v_def is null then
+      action := 'error'; message := format('%s has no field "%s"', v_cat_name, v_key); return;
+    end if;
+    if jsonb_typeof(v_value) not in ('string', 'number', 'boolean') then
+      action := 'error'; message := format('"%s" isn''t a single value', v_key); return;
+    end if;
+    if v_def ->> 'value_type' = 'number' and import_number(v_value) = 'NaN' then
+      action := 'error'; message := format('%s isn''t a number: "%s"', v_key, v_value #>> '{}'); return;
+    end if;
+    if v_def ->> 'value_type' = 'enum' and not (v_def -> 'enum_values') ? (v_value #>> '{}') then
+      v_notes := v_notes || format('adds "%s" to %s', v_value #>> '{}', v_key);
+    end if;
+  end loop;
+
+  target_id := import_product_match(v_cat.category_id, v_brand, v_name, v_attrs, v_sku, v_barcode);
+
+  -- A code already on something else can't be used again.
+  if v_barcode is not null then
+    v_owner := barcode_owner(v_barcode, 'products', target_id);
+    if v_owner is not null then
+      action := 'error'; message := format('UPC %s is already %s', v_barcode, v_owner); return;
+    end if;
+  end if;
+  if v_sku is not null and exists (select 1 from products p where p.sku = v_sku and p.id is distinct from target_id) then
+    action := 'error'; message := format('SKU %s is already another product''s', v_sku); return;
+  end if;
+  if v_frame is not null then
+    -- The product's own frame with this barcode is no clash (it's already here).
+    select u.id into v_unit from product_units u
+     where u.product_id = target_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame);
+    v_owner := barcode_owner(v_frame, 'product_units', v_unit);
+    if v_owner is not null then
+      action := 'error'; message := format('Frame barcode %s is already %s', v_frame, v_owner); return;
+    end if;
+  end if;
+
+  if target_id is null then
+    if v_cat.category_id is null then
+      v_notes := array[format('in the new category %s', v_cat_name)] || v_notes;
+    end if;
+    -- Required fields only bind a new product.
+    for v_key in select key from jsonb_each(v_fields) where (value ->> 'required')::boolean loop
+      if import_text(v_attrs -> v_key) is null then
+        action := 'error'; message := format('%s needs %s', v_cat_name, v_key); return;
+      end if;
+    end loop;
+    action := 'new';
+    v_frames := case when v_frame is not null then 1 else coalesce(v_qty, 0)::integer end;
+    message := concat_ws(' · ',
+      'New product',
+      case when v_cat.serialized and v_frames > 0
+           then format('%s frame%s%s', v_frames, case when v_frames = 1 then '' else 's' end,
+                       case when v_frame_status = 'demo' then ' (demo)' else '' end)
+           when not v_cat.serialized and coalesce(v_qty, 0) > 0 then format('%s on hand', trim_scale(v_qty)) end,
+      case when v_vendor is not null and not exists (select 1 from vendors where lower(btrim(name)) = lower(v_vendor))
+           then format('adds vendor %s', v_vendor) end,
+      nullif(array_to_string(v_notes, ' · '), ''));
+    return;
+  end if;
+
+  -- An existing product: only what the file changes. A UPC or SKU that
+  -- belongs to a product in another category is a mix-up, not an update.
+  select * into v_product from products where id = target_id;
+  if v_product.category_id is distinct from v_cat.category_id then
+    action := 'error';
+    message := format('%s is %s in %s, not %s',
+                      coalesce('UPC ' || v_barcode, 'SKU ' || v_sku),
+                      trim(coalesce(v_product.brand || ' ', '') || v_product.name),
+                      (select name from categories where id = v_product.category_id), v_cat_name);
+    target_id := null;
+    return;
+  end if;
+  if v_price is not null and v_price is distinct from v_product.sell_price then
+    v_changes := v_changes || format('price %s → %s', coalesce(v_product.sell_price::text, 'none'), v_price);
+  end if;
+  if v_cost is not null and v_cost is distinct from v_product.cost then
+    v_changes := v_changes || format('cost %s → %s', coalesce(v_product.cost::text, 'none'), v_cost);
+  end if;
+  if v_reorder is not null and v_reorder::integer is distinct from v_product.reorder_point then
+    v_changes := v_changes || format('reorder point %s → %s', coalesce(v_product.reorder_point::text, 'none'), v_reorder);
+  end if;
+  if v_sku is not null and v_sku is distinct from v_product.sku then
+    v_changes := v_changes || format('SKU %s', v_sku);
+  end if;
+  if v_barcode is not null and (v_product.barcode is null or barcode_canonical(v_barcode) <> barcode_canonical(v_product.barcode)) then
+    v_changes := v_changes || format('UPC %s', v_barcode);
+  end if;
+  if v_vendor is not null and v_product.vendor_id is distinct from
+       (select id from vendors where lower(btrim(name)) = lower(v_vendor)) then
+    v_changes := v_changes || format('vendor %s', v_vendor);
+  end if;
+  if v_vendor_sku is not null and v_vendor_sku is distinct from v_product.vendor_sku then
+    v_changes := v_changes || format('vendor SKU %s', v_vendor_sku);
+  end if;
+  if v_frame is not null and v_unit is null then
+    v_changes := v_changes || format('adds frame %s%s', v_frame, case when v_frame_status = 'demo' then ' (demo)' else '' end);
+  end if;
+
+  -- Stock already here is never added to again: a second file (or the same
+  -- one twice) would count it twice. Counts are corrected with a stock count.
+  if v_qty is not null and v_frame is null then
+    select on_hand into v_on_hand from product_stock where product_id = target_id;
+    if v_on_hand is distinct from v_qty then
+      v_notes := v_notes || format('stock stays at %s (file: %s); correct it with a stock count', trim_scale(v_on_hand), trim_scale(v_qty));
+    end if;
+  end if;
+
+  if cardinality(v_changes) = 0 then
+    action := 'skip';
+    message := concat_ws(' · ', 'Already here, no changes', nullif(array_to_string(v_notes, ' · '), ''));
+  else
+    action := 'update';
+    message := concat_ws(' · ', 'Update: ' || array_to_string(v_changes, ', '), nullif(array_to_string(v_notes, ' · '), ''));
+  end if;
+end;
+$$;
+
+-- The same product twice in one file: its key (UPC, else SKU, else category +
+-- brand + name + fields), so the preview can say which row came first.
+create or replace function import_product_key(p_data jsonb)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    'upc:' || barcode_canonical(import_text(p_data -> 'barcode')),
+    'sku:' || import_text(p_data -> 'sku'),
+    'key:' || lower(coalesce(import_text(p_data -> 'category'), '')) || '|'
+           || lower(coalesce(import_text(p_data -> 'brand'), '')) || '|'
+           || lower(coalesce(import_text(p_data -> 'name'), '')) || '|'
+           || coalesce(p_data -> 'attributes', '{}')::text);
+$$;
+
+-- The batch's own additions must be well formed before any row is checked.
+create or replace function import_check_batch(p_batch import_batches)
+returns void
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_el jsonb;
+begin
+  for v_el in select * from jsonb_array_elements(p_batch.new_categories) loop
+    if jsonb_typeof(v_el) <> 'object' or char_length(coalesce(btrim(v_el ->> 'name'), '')) not between 1 and 60 then
+      raise exception 'A new category needs a name of 1 to 60 characters';
+    end if;
+  end loop;
+  for v_el in select * from jsonb_array_elements(p_batch.new_attributes) loop
+    if jsonb_typeof(v_el) <> 'object'
+       or coalesce(v_el ->> 'name', '') !~ '^[a-z][a-z0-9_]{0,39}$'
+       or coalesce(v_el ->> 'value_type', '') not in ('number', 'text', 'enum', 'bool')
+       or char_length(coalesce(btrim(v_el ->> 'category'), '')) = 0
+       or char_length(coalesce(v_el ->> 'unit', '')) > 20 then
+      raise exception 'A new field needs a category, a name like head_size and a type (number, text, enum or bool)';
+    end if;
+  end loop;
+end;
+$$;
+
+-- The admin who may run an import, and the batch, locked; staged only.
+create or replace function import_lock_batch(p_batch_id uuid)
+returns import_batches
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch import_batches%rowtype;
+begin
+  perform require_staff();
+  if not is_admin() then
+    raise exception 'Only admins can import' using errcode = '42501';
+  end if;
+  -- One import at a time: two posting at once could both create the same product.
+  perform pg_advisory_xact_lock(hashtext('acestock.import'));
+  select * into v_batch from import_batches where id = p_batch_id for update;
+  if not found then
+    raise exception 'Unknown import %', p_batch_id;
+  end if;
+  if v_batch.status <> 'staged' then
+    raise exception 'IMP-% is already %', v_batch.number, v_batch.status;
+  end if;
+  return v_batch;
+end;
+$$;
+
+-- What each row of a staged batch would do; returns the totals.
+create or replace function preview_import(p_batch_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch   import_batches%rowtype := import_lock_batch(p_batch_id);
+  v_row     import_rows%rowtype;
+  v_check   record;
+  v_seen    jsonb := '{}';
+  v_key     text;
+  v_summary jsonb;
+begin
+  perform import_check_batch(v_batch);
+
+  for v_row in select * from import_rows where batch_id = p_batch_id order by row_no loop
+    select * into v_check from import_check_product(v_batch, v_row.data);
+    v_key := import_product_key(v_row.data);
+    if v_check.action <> 'error' and v_seen ? v_key then
+      if import_text(v_row.data -> 'frame_barcode') is not null then
+        v_check.message := format('Another frame of row %s''s product', v_seen ->> v_key);
+        v_check.action := case when v_check.action = 'new' then 'update' else v_check.action end;
+      else
+        v_check.action := 'error';
+        v_check.message := format('Same product as row %s', v_seen ->> v_key);
+      end if;
+    end if;
+    if not v_seen ? v_key then
+      v_seen := v_seen || jsonb_build_object(v_key, v_row.row_no);
+    end if;
+    update import_rows
+       set action = v_check.action, message = v_check.message, target_id = v_check.target_id
+     where batch_id = p_batch_id and row_no = v_row.row_no;
+  end loop;
+
+  select jsonb_build_object(
+           'new',    count(*) filter (where action = 'new'),
+           'update', count(*) filter (where action = 'update'),
+           'skip',   count(*) filter (where action = 'skip'),
+           'error',  count(*) filter (where action = 'error'))
+    into v_summary
+    from import_rows where batch_id = p_batch_id;
+  update import_batches set summary = v_summary where id = p_batch_id;
+  return v_summary;
+end;
+$$;
+
+comment on function preview_import(uuid) is
+  'Works out what each row of a staged import would do (new / update / skip / error) and returns the totals. Admins only (0142).';
+
+create or replace function cancel_import(p_batch_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform import_lock_batch(p_batch_id);
+  update import_batches
+     set status = 'cancelled', cancelled_by = auth.uid(), cancelled_at = now()
+   where id = p_batch_id;
+end;
+$$;
+
+comment on function cancel_import(uuid) is 'Drops a staged import without posting it (kept for the record). Admins only (0142).';
+
+revoke all on function import_text(jsonb), import_number(jsonb),
+  import_category(import_batches, text), import_category_fields(import_batches, uuid, text),
+  import_product_match(uuid, text, text, jsonb, text, text),
+  import_check_product(import_batches, jsonb), import_product_key(jsonb),
+  import_check_batch(import_batches), import_lock_batch(uuid)
+  from public, anon, authenticated;
+revoke all on function preview_import(uuid), cancel_import(uuid) from public, anon;
+grant execute on function preview_import(uuid), cancel_import(uuid) to authenticated;
+
+-- >>> supabase/migrations/0143_post_import.sql
+-- =============================================================================
+-- 0143_post_import.sql — posting a checked import (AceStock, Phase 6E)
+--
+-- post_import(batch, skip_errors) brings a staged batch (0142) into the shop
+-- in one transaction:
+--   1. adds the categories and fields the admin chose to add with it;
+--   2. goes through the rows in file order, checking each again with the same
+--      rules as the preview (so an earlier row's new product is matched by a
+--      later row of the same racquet):
+--        - new: the product is created, with its vendor (added if new), and
+--          its stock received as "Import IMP-1001" at the file's cost; a
+--          racquet's quantity becomes that many frames (barcodes added later
+--          from the frame labels), a frame barcode one frame, in stock or a
+--          demo;
+--        - update: only the price, cost, reorder point, SKU, UPC and vendor
+--          the file gives are changed, and a frame barcode not yet here is
+--          added. Stock already here is never added to again, so posting the
+--          same file twice changes nothing;
+--      a dropdown choice the row uses that isn't on the list yet is added;
+--   3. marks the batch posted with its totals.
+-- Rows with errors stop the whole post unless skip_errors is set, when they
+-- are left out (and stay listed as errors). Admins only; like the other
+-- admin-only functions (e.g. lock_stock_count_for_admin), a server-side call
+-- with no signed-in user (the service role) is let through, so 0142's
+-- import_lock_batch is restated with that rule. Re-runnable.
+-- =============================================================================
+
+-- The admin who may run an import, and the batch, locked; staged only.
+-- (0142, now letting a server-side call through like the other admin checks.)
+create or replace function import_lock_batch(p_batch_id uuid)
+returns import_batches
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch import_batches%rowtype;
+begin
+  perform require_staff();
+  if auth.uid() is not null and not is_admin() then
+    raise exception 'Only admins can import' using errcode = '42501';
+  end if;
+  -- One import at a time: two posting at once could both create the same product.
+  perform pg_advisory_xact_lock(hashtext('acestock.import'));
+  select * into v_batch from import_batches where id = p_batch_id for update;
+  if not found then
+    raise exception 'Unknown import %', p_batch_id;
+  end if;
+  if v_batch.status <> 'staged' then
+    raise exception 'IMP-% is already %', v_batch.number, v_batch.status;
+  end if;
+  return v_batch;
+end;
+$$;
+
+-- Adds the categories and fields a batch brings. Internal.
+create or replace function import_add_categories_and_fields(p_batch import_batches)
+returns void
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_el  jsonb;
+  v_cat uuid;
+begin
+  for v_el in select * from jsonb_array_elements(p_batch.new_categories) loop
+    if not exists (select 1 from categories where lower(name) = lower(btrim(v_el ->> 'name'))) then
+      insert into categories (name, sort_order, serialized_default)
+      values (btrim(v_el ->> 'name'),
+              coalesce((select max(sort_order) + 1 from categories), 0),
+              coalesce((v_el ->> 'serialized')::boolean, false));
+    end if;
+  end loop;
+
+  for v_el in select * from jsonb_array_elements(p_batch.new_attributes) loop
+    select id into v_cat from categories where lower(name) = lower(btrim(v_el ->> 'category'));
+    if v_cat is null then
+      raise exception 'The new field % is for the category %, which isn''t set up',
+        v_el ->> 'name', v_el ->> 'category';
+    end if;
+    insert into attribute_defs (category_id, name, value_type, unit, required, enum_values, sort_order)
+    values (v_cat, v_el ->> 'name', v_el ->> 'value_type', nullif(btrim(v_el ->> 'unit'), ''), false,
+            case when v_el ->> 'value_type' = 'enum' then '[]'::jsonb end,
+            coalesce((select max(sort_order) + 1 from attribute_defs where category_id = v_cat), 1))
+    on conflict (category_id, name) do nothing;
+  end loop;
+end;
+$$;
+
+-- Adds the dropdown choices a row uses that aren't on the list yet. Internal.
+create or replace function import_add_enum_values(p_category_id uuid, p_attributes jsonb)
+returns void
+language sql
+set search_path = public, pg_temp
+as $$
+  update attribute_defs a
+     set enum_values = coalesce(a.enum_values, '[]'::jsonb) || to_jsonb(p_attributes ->> a.name)
+   where a.category_id = p_category_id
+     and a.value_type = 'enum'
+     and nullif(btrim(p_attributes ->> a.name), '') is not null
+     and not coalesce(a.enum_values, '[]'::jsonb) ? (p_attributes ->> a.name);
+$$;
+
+-- Posts one product row after it was checked; returns the product. Internal.
+create or replace function import_post_product(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+returns uuid
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_note        text := 'Import IMP-' || p_batch.number;
+  v_category_id uuid := (select id from categories where lower(name) = lower(import_text(p_data -> 'category')));
+  v_attrs       jsonb := coalesce(p_data -> 'attributes', '{}');
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     integer := import_number(p_data -> 'reorder_point')::integer;
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor_name text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_vendor_id   uuid;
+  v_product_id  uuid := p_target;
+  v_serialized  boolean;
+begin
+  perform import_add_enum_values(v_category_id, v_attrs);
+
+  if v_vendor_name is not null then
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor_name);
+    if v_vendor_id is null then
+      insert into vendors (name) values (v_vendor_name) returning id into v_vendor_id;
+    end if;
+  end if;
+
+  if v_product_id is null then
+    insert into products (category_id, brand, name, description, attributes, sell_price, cost,
+                          reorder_point, sku, barcode, vendor_id, vendor_sku)
+    values (v_category_id, import_text(p_data -> 'brand'), import_text(p_data -> 'name'),
+            import_text(p_data -> 'description'), v_attrs, v_price, v_cost, v_reorder, v_sku, v_barcode,
+            v_vendor_id, v_vendor_sku)
+    returning id, is_serialized into v_product_id, v_serialized;
+
+    if not v_serialized and coalesce(v_qty, 0) > 0 then
+      perform receive_stock(v_product_id, v_qty, v_cost, null, v_note);
+    elsif v_serialized and v_frame is null and coalesce(v_qty, 0) > 0 then
+      insert into product_units (product_id, status, note)
+      select v_product_id, 'in_stock', v_note from generate_series(1, v_qty::integer);
+    end if;
+  elsif p_action = 'update' then
+    update products
+       set sell_price    = coalesce(v_price, sell_price),
+           cost          = coalesce(v_cost, cost),
+           reorder_point = coalesce(v_reorder, reorder_point),
+           sku           = coalesce(v_sku, sku),
+           barcode       = coalesce(v_barcode, barcode),
+           vendor_id     = coalesce(v_vendor_id, vendor_id),
+           vendor_sku    = coalesce(v_vendor_sku, vendor_sku)
+     where id = v_product_id;
+  end if;
+
+  if v_frame is not null and not exists (
+       select 1 from product_units u
+        where u.product_id = v_product_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame)) then
+    insert into product_units (product_id, barcode, status, note)
+    values (v_product_id, v_frame, v_frame_status, v_note);
+  end if;
+
+  return v_product_id;
+end;
+$$;
+
+create or replace function post_import(p_batch_id uuid, p_skip_errors boolean default false)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch   import_batches%rowtype;
+  v_row     import_rows%rowtype;
+  v_check   record;
+  v_errors  integer;
+  v_summary jsonb;
+begin
+  -- Check every row first (and lock the batch); refuse while rows have errors
+  -- unless they're to be left out.
+  v_summary := preview_import(p_batch_id);
+  v_errors := (v_summary ->> 'error')::integer;
+  if v_errors > 0 and not coalesce(p_skip_errors, false) then
+    raise exception '% row% of this import can''t be brought in; fix them or leave them out',
+      v_errors, case when v_errors = 1 then '' else 's' end;
+  end if;
+
+  select * into v_batch from import_batches where id = p_batch_id;
+  perform import_add_categories_and_fields(v_batch);
+
+  for v_row in select * from import_rows where batch_id = p_batch_id and action <> 'error' order by row_no loop
+    -- Checked again now that earlier rows (and the new categories) are in.
+    select * into v_check from import_check_product(v_batch, v_row.data);
+    if v_check.action = 'error' then
+      raise exception 'Row %: %', v_row.row_no, v_check.message;
+    end if;
+    update import_rows
+       set action = v_check.action,
+           message = v_check.message,
+           target_id = import_post_product(v_batch, v_row.data, v_check.action, v_check.target_id)
+     where batch_id = p_batch_id and row_no = v_row.row_no;
+  end loop;
+
+  select jsonb_build_object(
+           'new',    count(*) filter (where action = 'new'),
+           'update', count(*) filter (where action = 'update'),
+           'skip',   count(*) filter (where action = 'skip'),
+           'error',  count(*) filter (where action = 'error'))
+    into v_summary
+    from import_rows where batch_id = p_batch_id;
+  update import_batches
+     set status = 'posted', posted_by = auth.uid(), posted_at = now(), summary = v_summary
+   where id = p_batch_id;
+  return v_summary;
+end;
+$$;
+
+comment on function post_import(uuid, boolean) is
+  'Brings a staged import into the shop in one go: new categories and fields, new and updated products, their stock and frames. Admins only (0143).';
+
+revoke all on function import_lock_batch(uuid), import_add_categories_and_fields(import_batches),
+  import_add_enum_values(uuid, jsonb), import_post_product(import_batches, jsonb, text, uuid)
+  from public, anon, authenticated;
+revoke all on function post_import(uuid, boolean) from public, anon;
+grant execute on function post_import(uuid, boolean) to authenticated;
+
+-- >>> supabase/migrations/0144_import_customers.sql
+-- =============================================================================
+-- 0144_import_customers.sql — customers in an import (AceStock, Phase 6E)
+--
+-- A shop's customer list comes over with the same staged import as its
+-- catalog (0142–0143), as rows of kind 'customer':
+--   data: first_name, last_name, phone, email, tax_exempt_id, player_notes,
+--         store_credit, gift_card_code, gift_card_balance,
+--         racquet_brand, racquet_model, racquet_grip, racquet_barcode.
+-- A row matches a customer already here by email, then by phone (the last 10
+-- digits). Then:
+--   - new: the customer is added (opted in to nothing: consent isn't
+--     imported), with their opening store credit and gift card balance, each
+--     recorded as "Import IMP-1001", and their racquet;
+--   - already here: only blanks are filled in (phone, email, tax exempt ID,
+--     notes), never overwritten; a racquet or gift card not yet on file is
+--     added; store credit is not added again (posting the same file twice
+--     would double it), so the preview says so.
+-- preview_import and post_import are restated from 0142/0143 with a branch
+-- for customer rows; the product path is unchanged. Admins only. Re-runnable.
+-- =============================================================================
+
+alter table import_rows drop constraint if exists import_rows_kind_check;
+alter table import_rows add constraint import_rows_kind_check check (kind in ('product', 'customer'));
+
+-- The last 10 digits of a phone number, for matching; null when too short.
+create or replace function import_phone_key(p_phone text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case when char_length(regexp_replace(coalesce(p_phone, ''), '\D', '', 'g')) >= 7
+              then right(regexp_replace(p_phone, '\D', '', 'g'), 10) end;
+$$;
+
+-- The customer already here a row is: same email, else same phone.
+create or replace function import_customer_match(p_email text, p_phone text)
+returns uuid
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    (select c.id from customers c
+      where p_email is not null and lower(btrim(c.email)) = lower(p_email)
+      order by c.is_active desc, c.created_at limit 1),
+    (select c.id from customers c
+      where import_phone_key(p_phone) is not null and import_phone_key(c.phone_number) = import_phone_key(p_phone)
+      order by c.is_active desc, c.created_at limit 1));
+$$;
+
+-- What posting one customer row would do, and why (like import_check_product).
+create or replace function import_check_customer(p_data jsonb,
+                                                 out action text, out message text, out target_id uuid)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_first     text := import_text(p_data -> 'first_name');
+  v_last      text := import_text(p_data -> 'last_name');
+  v_phone     text := import_text(p_data -> 'phone');
+  v_email     text := import_text(p_data -> 'email');
+  v_exempt_id text := import_text(p_data -> 'tax_exempt_id');
+  v_notes     text := import_text(p_data -> 'player_notes');
+  v_credit    numeric := import_number(p_data -> 'store_credit');
+  v_card      text := import_text(p_data -> 'gift_card_code');
+  v_card_bal  numeric := import_number(p_data -> 'gift_card_balance');
+  v_r_brand   text := import_text(p_data -> 'racquet_brand');
+  v_r_model   text := import_text(p_data -> 'racquet_model');
+  v_r_grip    text := import_text(p_data -> 'racquet_grip');
+  v_r_barcode text := import_text(p_data -> 'racquet_barcode');
+  v_customer  customers%rowtype;
+  v_owner     text;
+  v_card_id   uuid;
+  v_has_racquet boolean;
+  v_changes   text[] := '{}';
+  v_notes_out text[] := '{}';
+begin
+  if v_first is null and v_last is null then
+    action := 'error'; message := 'No name'; return;
+  end if;
+  if char_length(coalesce(v_first, '')) > 100 or char_length(coalesce(v_last, '')) > 100 then
+    action := 'error'; message := 'The name is too long'; return;
+  end if;
+  if v_email is not null and not is_valid_email(v_email) then
+    action := 'error'; message := format('"%s" isn''t an email address', v_email); return;
+  end if;
+  if v_phone is not null and char_length(v_phone) > 40 then
+    action := 'error'; message := 'The phone number is too long'; return;
+  end if;
+  if v_exempt_id is not null and char_length(v_exempt_id) > 50 then
+    action := 'error'; message := 'The tax exempt ID is too long'; return;
+  end if;
+  if v_credit = 'NaN' or v_card_bal = 'NaN' then
+    action := 'error';
+    message := 'Not a number: ' || concat_ws(', ',
+      case when v_credit = 'NaN' then format('store credit "%s"', import_text(p_data -> 'store_credit')) end,
+      case when v_card_bal = 'NaN' then format('gift card balance "%s"', import_text(p_data -> 'gift_card_balance')) end);
+    return;
+  end if;
+  if v_credit < 0 or v_card_bal < 0 or v_credit <> round(v_credit, 2) or v_card_bal <> round(v_card_bal, 2) then
+    action := 'error'; message := 'Store credit and gift card balances must be whole cents, not below zero'; return;
+  end if;
+  if v_card_bal > 0 and v_card is null then
+    action := 'error'; message := 'A gift card balance needs the card''s code'; return;
+  end if;
+  if (v_r_barcode is not null or v_r_grip is not null) and v_r_model is null then
+    action := 'error'; message := 'A racquet needs its model'; return;
+  end if;
+
+  target_id := import_customer_match(v_email, v_phone);
+
+  if v_card is not null then
+    select id into v_card_id from gift_cards where barcode_canonical(code) = barcode_canonical(v_card);
+    if v_card_id is null then
+      v_owner := barcode_owner(v_card, 'gift_cards', null);
+      if v_owner is not null then
+        action := 'error'; message := format('Gift card code %s is already %s', v_card, v_owner); return;
+      end if;
+    end if;
+  end if;
+  if v_r_barcode is not null then
+    v_owner := barcode_owner(v_r_barcode, 'customer_rackets',
+                             (select r.id from customer_rackets r
+                               where r.customer_id = target_id and r.is_active
+                                 and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode)));
+    if v_owner is not null then
+      action := 'error'; message := format('Racquet tag %s is already %s', v_r_barcode, v_owner); return;
+    end if;
+  end if;
+
+  v_has_racquet := v_r_model is not null and exists (
+    select 1 from customer_rackets r
+     where r.customer_id = target_id and r.is_active
+       and ((v_r_barcode is not null and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode))
+            or (v_r_barcode is null and lower(coalesce(r.brand, '')) = lower(coalesce(v_r_brand, ''))
+                and lower(r.model) = lower(v_r_model))));
+
+  if target_id is null then
+    action := 'new';
+    message := concat_ws(' · ', 'New customer',
+      case when v_exempt_id is not null then 'tax exempt' end,
+      case when v_credit > 0 then format('%s store credit', to_char(v_credit, 'FM$999,999,990.00')) end,
+      case when v_card is not null and v_card_id is null
+           then format('gift card %s%s', v_card,
+                       case when v_card_bal > 0 then ' ' || to_char(v_card_bal, 'FM$999,999,990.00') else '' end) end,
+      case when v_card_id is not null then format('gift card %s is already here, left as it is', v_card) end,
+      case when v_r_model is not null then format('racquet %s', trim(coalesce(v_r_brand || ' ', '') || v_r_model)) end);
+    return;
+  end if;
+
+  select * into v_customer from customers where id = target_id;
+  if v_phone is not null and v_customer.phone_number is null then v_changes := v_changes || 'phone'::text; end if;
+  if v_email is not null and v_customer.email is null then v_changes := v_changes || 'email'::text; end if;
+  if v_exempt_id is not null and not v_customer.tax_exempt then v_changes := v_changes || 'tax exempt'::text; end if;
+  if v_notes is not null and v_customer.player_notes is null then v_changes := v_changes || 'notes'::text; end if;
+  if v_card is not null and v_card_id is null then v_changes := v_changes || format('gift card %s', v_card); end if;
+  if v_r_model is not null and not v_has_racquet then
+    v_changes := v_changes || format('racquet %s', trim(coalesce(v_r_brand || ' ', '') || v_r_model));
+  end if;
+  if v_credit > 0 then
+    v_notes_out := v_notes_out || 'store credit not added: they''re already here'::text;
+  end if;
+  if not v_customer.is_active and cardinality(v_changes) > 0 then
+    action := 'error'; message := format('%s %s is inactive', v_customer.first_name, v_customer.last_name); return;
+  end if;
+
+  if cardinality(v_changes) = 0 then
+    action := 'skip';
+    message := concat_ws(' · ', format('Already here (%s %s), no changes', v_customer.first_name, v_customer.last_name),
+                         nullif(array_to_string(v_notes_out, ' · '), ''));
+  else
+    action := 'update';
+    message := concat_ws(' · ', format('%s %s: adds %s', v_customer.first_name, v_customer.last_name,
+                                       array_to_string(v_changes, ', ')),
+                         nullif(array_to_string(v_notes_out, ' · '), ''));
+  end if;
+end;
+$$;
+
+-- Posts one customer row after it was checked; returns the customer. Internal.
+create or replace function import_post_customer(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+returns uuid
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_note      text := 'Import IMP-' || p_batch.number;
+  v_phone     text := import_text(p_data -> 'phone');
+  v_email     text := import_text(p_data -> 'email');
+  v_exempt_id text := import_text(p_data -> 'tax_exempt_id');
+  v_notes     text := import_text(p_data -> 'player_notes');
+  v_credit    numeric := import_number(p_data -> 'store_credit');
+  v_card      text := import_text(p_data -> 'gift_card_code');
+  v_card_bal  numeric := import_number(p_data -> 'gift_card_balance');
+  v_r_model   text := import_text(p_data -> 'racquet_model');
+  v_r_brand   text := import_text(p_data -> 'racquet_brand');
+  v_r_barcode text := import_text(p_data -> 'racquet_barcode');
+  v_id        uuid := p_target;
+  v_card_id   uuid;
+begin
+  if v_id is null then
+    insert into customers (first_name, last_name, phone_number, email, tax_exempt, tax_exempt_id, player_notes)
+    values (coalesce(import_text(p_data -> 'first_name'), ''), coalesce(import_text(p_data -> 'last_name'), ''),
+            v_phone, v_email, v_exempt_id is not null, v_exempt_id, v_notes)
+    returning id into v_id;
+    if v_credit > 0 then
+      perform add_store_credit(v_id, v_credit, v_note);
+    end if;
+  elsif p_action = 'update' then
+    update customers
+       set phone_number  = coalesce(phone_number, v_phone),
+           email         = coalesce(email, v_email),
+           tax_exempt    = tax_exempt or v_exempt_id is not null,
+           tax_exempt_id = coalesce(tax_exempt_id, v_exempt_id),
+           player_notes  = coalesce(player_notes, v_notes)
+     where id = v_id;
+  end if;
+
+  if v_card is not null and not exists (select 1 from gift_cards where barcode_canonical(code) = barcode_canonical(v_card)) then
+    v_card_id := ensure_gift_card(v_card, v_id);
+    if v_card_bal > 0 then
+      perform adjust_gift_card(v_card_id, v_card_bal, v_note);
+    end if;
+  end if;
+
+  if v_r_model is not null and not exists (
+       select 1 from customer_rackets r
+        where r.customer_id = v_id and r.is_active
+          and ((v_r_barcode is not null and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode))
+               or (v_r_barcode is null and lower(coalesce(r.brand, '')) = lower(coalesce(v_r_brand, ''))
+                   and lower(r.model) = lower(v_r_model)))) then
+    insert into customer_rackets (customer_id, brand, model, grip_size, barcode)
+    values (v_id, v_r_brand, v_r_model, import_text(p_data -> 'racquet_grip'), v_r_barcode);
+  end if;
+
+  return v_id;
+end;
+$$;
+
+-- The same customer twice in one file: email, else phone, else name.
+create or replace function import_customer_key(p_data jsonb)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    'email:' || lower(import_text(p_data -> 'email')),
+    'phone:' || import_phone_key(import_text(p_data -> 'phone')),
+    'name:' || lower(coalesce(import_text(p_data -> 'first_name'), '')) || '|'
+            || lower(coalesce(import_text(p_data -> 'last_name'), '')));
+$$;
+
+-- One row checked, whatever its kind. Internal.
+create or replace function import_check_row(p_batch import_batches, p_kind text, p_data jsonb,
+                                            out action text, out message text, out target_id uuid)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+begin
+  if p_kind = 'customer' then
+    select c.action, c.message, c.target_id into action, message, target_id from import_check_customer(p_data) c;
+  else
+    select c.action, c.message, c.target_id into action, message, target_id from import_check_product(p_batch, p_data) c;
+  end if;
+end;
+$$;
+
+-- 0142's preview, with customer rows (only the check and the duplicate key
+-- now depend on the row's kind).
+create or replace function preview_import(p_batch_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch   import_batches%rowtype := import_lock_batch(p_batch_id);
+  v_row     import_rows%rowtype;
+  v_check   record;
+  v_seen    jsonb := '{}';
+  v_key     text;
+  v_summary jsonb;
+begin
+  perform import_check_batch(v_batch);
+
+  for v_row in select * from import_rows where batch_id = p_batch_id order by row_no loop
+    select * into v_check from import_check_row(v_batch, v_row.kind, v_row.data);
+    v_key := case when v_row.kind = 'customer' then import_customer_key(v_row.data)
+                  else import_product_key(v_row.data) end;
+    if v_check.action <> 'error' and v_seen ? v_key then
+      if v_row.kind = 'product' and import_text(v_row.data -> 'frame_barcode') is not null then
+        v_check.message := format('Another frame of row %s''s product', v_seen ->> v_key);
+        v_check.action := case when v_check.action = 'new' then 'update' else v_check.action end;
+      else
+        v_check.action := 'error';
+        v_check.message := format('Same %s as row %s', v_row.kind, v_seen ->> v_key);
+      end if;
+    end if;
+    if not v_seen ? v_key then
+      v_seen := v_seen || jsonb_build_object(v_key, v_row.row_no);
+    end if;
+    update import_rows
+       set action = v_check.action, message = v_check.message, target_id = v_check.target_id
+     where batch_id = p_batch_id and row_no = v_row.row_no;
+  end loop;
+
+  select jsonb_build_object(
+           'new',    count(*) filter (where action = 'new'),
+           'update', count(*) filter (where action = 'update'),
+           'skip',   count(*) filter (where action = 'skip'),
+           'error',  count(*) filter (where action = 'error'))
+    into v_summary
+    from import_rows where batch_id = p_batch_id;
+  update import_batches set summary = v_summary where id = p_batch_id;
+  return v_summary;
+end;
+$$;
+
+comment on function preview_import(uuid) is
+  'Works out what each row of a staged import would do (new / update / skip / error) and returns the totals. Admins only (0142, customers 0144).';
+
+-- 0143's post, with customer rows.
+create or replace function post_import(p_batch_id uuid, p_skip_errors boolean default false)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch   import_batches%rowtype;
+  v_row     import_rows%rowtype;
+  v_check   record;
+  v_errors  integer;
+  v_summary jsonb;
+begin
+  -- Check every row first (and lock the batch); refuse while rows have errors
+  -- unless they're to be left out.
+  v_summary := preview_import(p_batch_id);
+  v_errors := (v_summary ->> 'error')::integer;
+  if v_errors > 0 and not coalesce(p_skip_errors, false) then
+    raise exception '% row% of this import can''t be brought in; fix them or leave them out',
+      v_errors, case when v_errors = 1 then '' else 's' end;
+  end if;
+
+  select * into v_batch from import_batches where id = p_batch_id;
+  perform import_add_categories_and_fields(v_batch);
+
+  for v_row in select * from import_rows where batch_id = p_batch_id and action <> 'error' order by row_no loop
+    -- Checked again now that earlier rows (and the new categories) are in.
+    select * into v_check from import_check_row(v_batch, v_row.kind, v_row.data);
+    if v_check.action = 'error' then
+      raise exception 'Row %: %', v_row.row_no, v_check.message;
+    end if;
+    update import_rows
+       set action = v_check.action,
+           message = v_check.message,
+           target_id = case when v_row.kind = 'customer'
+                            then import_post_customer(v_batch, v_row.data, v_check.action, v_check.target_id)
+                            else import_post_product(v_batch, v_row.data, v_check.action, v_check.target_id) end
+     where batch_id = p_batch_id and row_no = v_row.row_no;
+  end loop;
+
+  select jsonb_build_object(
+           'new',    count(*) filter (where action = 'new'),
+           'update', count(*) filter (where action = 'update'),
+           'skip',   count(*) filter (where action = 'skip'),
+           'error',  count(*) filter (where action = 'error'))
+    into v_summary
+    from import_rows where batch_id = p_batch_id;
+  update import_batches
+     set status = 'posted', posted_by = auth.uid(), posted_at = now(), summary = v_summary
+   where id = p_batch_id;
+  return v_summary;
+end;
+$$;
+
+comment on function post_import(uuid, boolean) is
+  'Brings a staged import into the shop in one go: new categories and fields, products with their stock and frames, and customers with their opening balances and racquets. Admins only (0143, customers 0144).';
+
+revoke all on function import_phone_key(text), import_customer_match(text, text), import_check_customer(jsonb),
+  import_post_customer(import_batches, jsonb, text, uuid), import_customer_key(jsonb),
+  import_check_row(import_batches, text, jsonb)
+  from public, anon, authenticated;
+revoke all on function preview_import(uuid), post_import(uuid, boolean) from public, anon;
+grant execute on function preview_import(uuid), post_import(uuid, boolean) to authenticated;
+
+-- >>> supabase/migrations/0145_import_demo_frames.sql
+-- =============================================================================
+-- 0145_import_demo_frames.sql — demo racquets in an import (AceStock, 6E)
+--
+-- A shop's demo list usually names the same models it sells, so its rows
+-- match products already here, and 0143 never adds stock to those (posting a
+-- file twice must not count it twice). Demo frames are different: they can be
+-- counted against the product's demo frames. So a racquet row marked demo
+-- (frame_status 'demo') with a quantity now:
+--   - creates that many demo frames for a new racquet (0143 made them in
+--     stock), and
+--   - brings an existing racquet's demo frames up to that count, never past
+--     it, so the same file twice adds nothing.
+-- import_check_product (0142) and import_post_product (0143) are restated
+-- with only those changes. Re-runnable.
+-- =============================================================================
+
+create or replace function import_check_product(p_batch import_batches, p_data jsonb,
+                                                out action text, out message text, out target_id uuid)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_notes       text[] := '{}';
+  v_cat_name    text := import_text(p_data -> 'category');
+  v_cat         record;
+  v_name        text := import_text(p_data -> 'name');
+  v_brand       text := import_text(p_data -> 'brand');
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor      text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     numeric := import_number(p_data -> 'reorder_point');
+  v_attrs       jsonb := coalesce(p_data -> 'attributes', '{}');
+  v_fields      jsonb;
+  v_key         text;
+  v_value       jsonb;
+  v_def         jsonb;
+  v_owner       text;
+  v_product     products%rowtype;
+  v_on_hand     numeric;
+  v_frames      integer;
+  v_unit        uuid;
+  v_demo_now    integer;
+  v_changes     text[] := '{}';
+begin
+  -- Plain mistakes first: these rows can't be posted.
+  if v_cat_name is null then
+    action := 'error'; message := 'No category'; return;
+  end if;
+  select * into v_cat from import_category(p_batch, v_cat_name);
+  if not v_cat.is_known then
+    action := 'error';
+    message := format('Category "%s" isn''t set up: choose one of yours or add it', v_cat_name);
+    return;
+  end if;
+  if v_name is null then
+    action := 'error'; message := 'No product name'; return;
+  end if;
+  if char_length(v_name) > 200 or char_length(coalesce(v_brand, '')) > 100 then
+    action := 'error'; message := 'Name or brand is too long'; return;
+  end if;
+  if jsonb_typeof(v_attrs) <> 'object' then
+    action := 'error'; message := 'Fields aren''t readable'; return;
+  end if;
+  if v_price = 'NaN' or v_cost = 'NaN' or v_qty = 'NaN' or v_reorder = 'NaN' then
+    action := 'error';
+    message := 'Not a number: ' || concat_ws(', ',
+      case when v_price = 'NaN' then format('price "%s"', import_text(p_data -> 'price')) end,
+      case when v_cost = 'NaN' then format('cost "%s"', import_text(p_data -> 'cost')) end,
+      case when v_qty = 'NaN' then format('quantity "%s"', import_text(p_data -> 'qty')) end,
+      case when v_reorder = 'NaN' then format('reorder point "%s"', import_text(p_data -> 'reorder_point')) end);
+    return;
+  end if;
+  if v_price < 0 or v_cost < 0 or v_qty < 0 or v_reorder < 0 then
+    action := 'error'; message := 'Price, cost, quantity and reorder point can''t be below zero'; return;
+  end if;
+  if v_price <> round(v_price, 2) or v_cost <> round(v_cost, 2) then
+    action := 'error'; message := 'Price and cost must be in whole cents'; return;
+  end if;
+  if v_reorder <> trunc(v_reorder) then
+    action := 'error'; message := 'The reorder point must be a whole number'; return;
+  end if;
+  if v_cat.serialized and v_qty <> trunc(v_qty) then
+    action := 'error'; message := format('%s are counted one by one: the quantity must be a whole number', v_cat_name); return;
+  end if;
+  if not v_cat.serialized and v_qty * 2 <> trunc(v_qty * 2) then
+    action := 'error'; message := 'The quantity must be whole or a half'; return;
+  end if;
+  if v_frame is not null and not v_cat.serialized then
+    action := 'error'; message := format('%s aren''t tracked one by one, so they have no frame barcodes', v_cat_name); return;
+  end if;
+  if v_frame_status not in ('in_stock', 'demo') then
+    action := 'error'; message := 'A frame is either in stock or a demo'; return;
+  end if;
+  if v_vendor is not null and char_length(v_vendor) > 100 then
+    action := 'error'; message := 'The vendor name is too long'; return;
+  end if;
+  if v_vendor_sku is not null and char_length(v_vendor_sku) > 60 then
+    action := 'error'; message := 'The vendor SKU is too long'; return;
+  end if;
+
+  -- Every field must be one the category has (or the batch adds), with a
+  -- usable value; a new choice for a dropdown is added when posting.
+  v_fields := import_category_fields(p_batch, v_cat.category_id, v_cat_name);
+  for v_key, v_value in select * from jsonb_each(v_attrs) loop
+    v_def := v_fields -> v_key;
+    if v_def is null then
+      action := 'error'; message := format('%s has no field "%s"', v_cat_name, v_key); return;
+    end if;
+    if jsonb_typeof(v_value) not in ('string', 'number', 'boolean') then
+      action := 'error'; message := format('"%s" isn''t a single value', v_key); return;
+    end if;
+    if v_def ->> 'value_type' = 'number' and import_number(v_value) = 'NaN' then
+      action := 'error'; message := format('%s isn''t a number: "%s"', v_key, v_value #>> '{}'); return;
+    end if;
+    if v_def ->> 'value_type' = 'enum' and not (v_def -> 'enum_values') ? (v_value #>> '{}') then
+      v_notes := v_notes || format('adds "%s" to %s', v_value #>> '{}', v_key);
+    end if;
+  end loop;
+
+  target_id := import_product_match(v_cat.category_id, v_brand, v_name, v_attrs, v_sku, v_barcode);
+
+  -- A code already on something else can't be used again.
+  if v_barcode is not null then
+    v_owner := barcode_owner(v_barcode, 'products', target_id);
+    if v_owner is not null then
+      action := 'error'; message := format('UPC %s is already %s', v_barcode, v_owner); return;
+    end if;
+  end if;
+  if v_sku is not null and exists (select 1 from products p where p.sku = v_sku and p.id is distinct from target_id) then
+    action := 'error'; message := format('SKU %s is already another product''s', v_sku); return;
+  end if;
+  if v_frame is not null then
+    -- The product's own frame with this barcode is no clash (it's already here).
+    select u.id into v_unit from product_units u
+     where u.product_id = target_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame);
+    v_owner := barcode_owner(v_frame, 'product_units', v_unit);
+    if v_owner is not null then
+      action := 'error'; message := format('Frame barcode %s is already %s', v_frame, v_owner); return;
+    end if;
+  end if;
+
+  if target_id is null then
+    if v_cat.category_id is null then
+      v_notes := array[format('in the new category %s', v_cat_name)] || v_notes;
+    end if;
+    -- Required fields only bind a new product.
+    for v_key in select key from jsonb_each(v_fields) where (value ->> 'required')::boolean loop
+      if import_text(v_attrs -> v_key) is null then
+        action := 'error'; message := format('%s needs %s', v_cat_name, v_key); return;
+      end if;
+    end loop;
+    action := 'new';
+    v_frames := case when v_frame is not null then 1 else coalesce(v_qty, 0)::integer end;
+    message := concat_ws(' · ',
+      'New product',
+      case when v_cat.serialized and v_frames > 0
+           then format('%s frame%s%s', v_frames, case when v_frames = 1 then '' else 's' end,
+                       case when v_frame_status = 'demo' then ' (demo)' else '' end)
+           when not v_cat.serialized and coalesce(v_qty, 0) > 0 then format('%s on hand', trim_scale(v_qty)) end,
+      case when v_vendor is not null and not exists (select 1 from vendors where lower(btrim(name)) = lower(v_vendor))
+           then format('adds vendor %s', v_vendor) end,
+      nullif(array_to_string(v_notes, ' · '), ''));
+    return;
+  end if;
+
+  -- An existing product: only what the file changes. A UPC or SKU that
+  -- belongs to a product in another category is a mix-up, not an update.
+  select * into v_product from products where id = target_id;
+  if v_product.category_id is distinct from v_cat.category_id then
+    action := 'error';
+    message := format('%s is %s in %s, not %s',
+                      coalesce('UPC ' || v_barcode, 'SKU ' || v_sku),
+                      trim(coalesce(v_product.brand || ' ', '') || v_product.name),
+                      (select name from categories where id = v_product.category_id), v_cat_name);
+    target_id := null;
+    return;
+  end if;
+  if v_price is not null and v_price is distinct from v_product.sell_price then
+    v_changes := v_changes || format('price %s → %s', coalesce(v_product.sell_price::text, 'none'), v_price);
+  end if;
+  if v_cost is not null and v_cost is distinct from v_product.cost then
+    v_changes := v_changes || format('cost %s → %s', coalesce(v_product.cost::text, 'none'), v_cost);
+  end if;
+  if v_reorder is not null and v_reorder::integer is distinct from v_product.reorder_point then
+    v_changes := v_changes || format('reorder point %s → %s', coalesce(v_product.reorder_point::text, 'none'), v_reorder);
+  end if;
+  if v_sku is not null and v_sku is distinct from v_product.sku then
+    v_changes := v_changes || format('SKU %s', v_sku);
+  end if;
+  if v_barcode is not null and (v_product.barcode is null or barcode_canonical(v_barcode) <> barcode_canonical(v_product.barcode)) then
+    v_changes := v_changes || format('UPC %s', v_barcode);
+  end if;
+  if v_vendor is not null and v_product.vendor_id is distinct from
+       (select id from vendors where lower(btrim(name)) = lower(v_vendor)) then
+    v_changes := v_changes || format('vendor %s', v_vendor);
+  end if;
+  if v_vendor_sku is not null and v_vendor_sku is distinct from v_product.vendor_sku then
+    v_changes := v_changes || format('vendor SKU %s', v_vendor_sku);
+  end if;
+  if v_frame is not null and v_unit is null then
+    v_changes := v_changes || format('adds frame %s%s', v_frame, case when v_frame_status = 'demo' then ' (demo)' else '' end);
+  end if;
+  -- Demo frames (0145) are brought up to the file's count, never past it, so
+  -- a demo list for models already for sale adds its demos once.
+  if v_cat.serialized and v_frame is null and v_frame_status = 'demo' and v_qty is not null then
+    select count(*) into v_demo_now from product_units where product_id = target_id and status = 'demo';
+    if v_qty > v_demo_now then
+      v_changes := v_changes || format('adds %s demo frame%s', v_qty - v_demo_now, case when v_qty - v_demo_now = 1 then '' else 's' end);
+    end if;
+  end if;
+
+  -- Stock already here is never added to again: a second file (or the same
+  -- one twice) would count it twice. Counts are corrected with a stock count.
+  if v_qty is not null and v_frame is null and v_frame_status <> 'demo' then
+    select on_hand into v_on_hand from product_stock where product_id = target_id;
+    if v_on_hand is distinct from v_qty then
+      v_notes := v_notes || format('stock stays at %s (file: %s); correct it with a stock count', trim_scale(v_on_hand), trim_scale(v_qty));
+    end if;
+  end if;
+
+  if cardinality(v_changes) = 0 then
+    action := 'skip';
+    message := concat_ws(' · ', 'Already here, no changes', nullif(array_to_string(v_notes, ' · '), ''));
+  else
+    action := 'update';
+    message := concat_ws(' · ', 'Update: ' || array_to_string(v_changes, ', '), nullif(array_to_string(v_notes, ' · '), ''));
+  end if;
+end;
+$$;
+
+create or replace function import_post_product(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+returns uuid
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_note        text := 'Import IMP-' || p_batch.number;
+  v_category_id uuid := (select id from categories where lower(name) = lower(import_text(p_data -> 'category')));
+  v_attrs       jsonb := coalesce(p_data -> 'attributes', '{}');
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     integer := import_number(p_data -> 'reorder_point')::integer;
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor_name text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_vendor_id   uuid;
+  v_product_id  uuid := p_target;
+  v_serialized  boolean;
+begin
+  perform import_add_enum_values(v_category_id, v_attrs);
+
+  if v_vendor_name is not null then
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor_name);
+    if v_vendor_id is null then
+      insert into vendors (name) values (v_vendor_name) returning id into v_vendor_id;
+    end if;
+  end if;
+
+  if v_product_id is null then
+    insert into products (category_id, brand, name, description, attributes, sell_price, cost,
+                          reorder_point, sku, barcode, vendor_id, vendor_sku)
+    values (v_category_id, import_text(p_data -> 'brand'), import_text(p_data -> 'name'),
+            import_text(p_data -> 'description'), v_attrs, v_price, v_cost, v_reorder, v_sku, v_barcode,
+            v_vendor_id, v_vendor_sku)
+    returning id, is_serialized into v_product_id, v_serialized;
+
+    if not v_serialized and coalesce(v_qty, 0) > 0 then
+      perform receive_stock(v_product_id, v_qty, v_cost, null, v_note);
+    elsif v_serialized and v_frame is null and coalesce(v_qty, 0) > 0 then
+      insert into product_units (product_id, status, note)
+      select v_product_id, v_frame_status, v_note from generate_series(1, v_qty::integer);
+    end if;
+  elsif p_action = 'update' then
+    update products
+       set sell_price    = coalesce(v_price, sell_price),
+           cost          = coalesce(v_cost, cost),
+           reorder_point = coalesce(v_reorder, reorder_point),
+           sku           = coalesce(v_sku, sku),
+           barcode       = coalesce(v_barcode, barcode),
+           vendor_id     = coalesce(v_vendor_id, vendor_id),
+           vendor_sku    = coalesce(v_vendor_sku, vendor_sku)
+     where id = v_product_id;
+  end if;
+
+  -- Demo frames of a product already here: up to the file's count (0145).
+  if p_target is not null and v_frame is null and v_frame_status = 'demo' and coalesce(v_qty, 0) > 0
+     and (select is_serialized from products where id = v_product_id) then
+    insert into product_units (product_id, status, note)
+    select v_product_id, 'demo', v_note
+      from generate_series(1, v_qty::integer - (select count(*)::integer from product_units
+                                                where product_id = v_product_id and status = 'demo'));
+  end if;
+
+  if v_frame is not null and not exists (
+       select 1 from product_units u
+        where u.product_id = v_product_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame)) then
+    insert into product_units (product_id, barcode, status, note)
+    values (v_product_id, v_frame, v_frame_status, v_note);
+  end if;
+
+  return v_product_id;
+end;
+$$;
+
+revoke all on function import_check_product(import_batches, jsonb), import_post_product(import_batches, jsonb, text, uuid)
+  from public, anon, authenticated;
+
+-- >>> supabase/migrations/0146_import_matching_fixes.sql
+-- =============================================================================
+-- 0146_import_matching_fixes.sql — an import never mixes up two products or two
+-- customers (AceStock, 6E code review: findings 1, 2, 5, 9, 10, 11)
+--
+--   1. Products: a row found by name alone never matches a product whose UPC or
+--      SKU differs from the file's (two grip colours with one name stay two
+--      products). A product's UPC is never replaced; a SKU match with another
+--      UPC is an error, and so is a name several products share.
+--   2. Customers: a shared phone isn't enough. The last name must be the same
+--      and the first name the same or a short form of it (Pat, Patricia);
+--      otherwise the row is a separate customer, and the preview says whose
+--      phone it shares. An email that belongs to someone with another first
+--      name is an error. Numbers like 555-555-5555 never match.
+--   3. Fields are saved the way the product page saves them (numbers as
+--      numbers, yes/no as true/false), so an import finds products made by hand.
+--   4. "12,50" is an error, not 1250: a comma only separates thousands.
+--   5. A vendor that's new is set on a product that had none (it was added but
+--      not set).
+--   6. A demo out with a customer counts as a demo, so the same demo list never
+--      adds it again; "demo" in a category not tracked one by one is an error.
+--   7. A matched customer's tax exemption is never changed.
+--   8. Values too big or too long for the shop's records are errors up front.
+-- The check and post functions are restated from 0144/0145 with only these
+-- changes. Re-runnable.
+-- =============================================================================
+
+-- A row's number: null when blank, NaN when it isn't one. "$1,299.00" and
+-- "12.5" read as numbers; "about 3" and "12,50" don't.
+create or replace function import_number(p_value jsonb)
+returns numeric
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case
+           when import_text(p_value) is null then null
+           when import_text(p_value) ~ '^-?\$?([0-9]+|[0-9]{1,3}(,[0-9]{3})+)(\.[0-9]+)?$'
+             then replace(replace(import_text(p_value), '$', ''), ',', '')::numeric
+           else 'NaN'::numeric
+         end;
+$$;
+
+-- A row's yes/no; null when blank or neither.
+create or replace function import_bool(p_value jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case
+           when lower(import_text(p_value)) in ('yes', 'y', 'true', 't', '1') then true
+           when lower(import_text(p_value)) in ('no', 'n', 'false', 'f', '0') then false
+         end;
+$$;
+
+-- A row's fields as the product page saves them, by each field's type; blanks
+-- left out. The values were checked first (import_check_product).
+create or replace function import_typed_attributes(p_fields jsonb, p_attributes jsonb)
+returns jsonb
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select coalesce(jsonb_object_agg(a.key,
+           case p_fields -> a.key ->> 'value_type'
+             when 'number' then to_jsonb(trim_scale(import_number(a.value)))
+             when 'bool' then to_jsonb(import_bool(a.value))
+             else to_jsonb(import_text(a.value))
+           end), '{}')
+    from jsonb_each(p_attributes) a
+   where import_text(a.value) is not null;
+$$;
+
+-- The products with a row's category, brand, name and fields whose UPC and
+-- SKU don't say otherwise: a code on both sides must be the same.
+-- ("is not distinct from" keeps the lookup on the name's index, not the
+-- category's, which would read the whole category for every row.)
+create or replace function import_product_name_matches(p_category_id uuid, p_brand text, p_name text,
+                                                       p_attributes jsonb, p_sku text, p_barcode text)
+returns setof uuid
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select p.id from products p
+   where p.category_id is not distinct from p_category_id
+     and lower(coalesce(p.brand, '')) = lower(coalesce(p_brand, ''))
+     and lower(p.name) = lower(p_name)
+     and p.attributes = p_attributes
+     and (p.barcode is null or p_barcode is null or barcode_canonical(p.barcode) = barcode_canonical(p_barcode))
+     and (p.sku is null or p_sku is null or p.sku = p_sku)
+   order by p.created_at;
+$$;
+
+-- The existing product a row is: same UPC, else same SKU, else the same name
+-- (above).
+create or replace function import_product_match(p_category_id uuid, p_brand text, p_name text,
+                                                p_attributes jsonb, p_sku text, p_barcode text)
+returns uuid
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    (select p.id from products p
+      where p_barcode is not null and p.barcode is not null
+        and barcode_canonical(p.barcode) = barcode_canonical(p_barcode)
+      limit 1),
+    (select p.id from products p where p_sku is not null and p.sku = p_sku limit 1),
+    (select m from import_product_name_matches(p_category_id, p_brand, p_name, p_attributes, p_sku, p_barcode) m limit 1));
+$$;
+
+-- What posting one product row would do, and why (0145, with the changes above).
+create or replace function import_check_product(p_batch import_batches, p_data jsonb,
+                                                out action text, out message text, out target_id uuid)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_notes       text[] := '{}';
+  v_cat_name    text := import_text(p_data -> 'category');
+  v_cat         record;
+  v_name        text := import_text(p_data -> 'name');
+  v_brand       text := import_text(p_data -> 'brand');
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor      text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     numeric := import_number(p_data -> 'reorder_point');
+  v_attrs       jsonb := coalesce(p_data -> 'attributes', '{}');
+  v_fields      jsonb;
+  v_key         text;
+  v_value       jsonb;
+  v_def         jsonb;
+  v_owner       text;
+  v_product     products%rowtype;
+  v_on_hand     numeric;
+  v_frames      integer;
+  v_unit        uuid;
+  v_demo_now    integer;
+  v_vendor_id   uuid;
+  v_changes     text[] := '{}';
+begin
+  -- Plain mistakes first: these rows can't be posted.
+  if v_cat_name is null then
+    action := 'error'; message := 'No category'; return;
+  end if;
+  select * into v_cat from import_category(p_batch, v_cat_name);
+  if not v_cat.is_known then
+    action := 'error';
+    message := format('Category "%s" isn''t set up: choose one of yours or add it', v_cat_name);
+    return;
+  end if;
+  if v_name is null then
+    action := 'error'; message := 'No product name'; return;
+  end if;
+  if char_length(v_name) > 200 or char_length(coalesce(v_brand, '')) > 100 then
+    action := 'error'; message := 'Name or brand is too long'; return;
+  end if;
+  if jsonb_typeof(v_attrs) <> 'object' then
+    action := 'error'; message := 'Fields aren''t readable'; return;
+  end if;
+  if v_price = 'NaN' or v_cost = 'NaN' or v_qty = 'NaN' or v_reorder = 'NaN' then
+    action := 'error';
+    message := 'Not a number: ' || concat_ws(', ',
+      case when v_price = 'NaN' then format('price "%s"', import_text(p_data -> 'price')) end,
+      case when v_cost = 'NaN' then format('cost "%s"', import_text(p_data -> 'cost')) end,
+      case when v_qty = 'NaN' then format('quantity "%s"', import_text(p_data -> 'qty')) end,
+      case when v_reorder = 'NaN' then format('reorder point "%s"', import_text(p_data -> 'reorder_point')) end);
+    return;
+  end if;
+  if v_price < 0 or v_cost < 0 or v_qty < 0 or v_reorder < 0 then
+    action := 'error'; message := 'Price, cost, quantity and reorder point can''t be below zero'; return;
+  end if;
+  if v_price <> round(v_price, 2) or v_cost <> round(v_cost, 2) then
+    action := 'error'; message := 'Price and cost must be in whole cents'; return;
+  end if;
+  if v_price > 9999999999.99 or v_cost > 9999999999.99 or v_qty > 1000000 or v_reorder > 1000000 then
+    action := 'error'; message := 'A price, cost, quantity or reorder point is too big: check the column'; return;
+  end if;
+  if v_reorder <> trunc(v_reorder) then
+    action := 'error'; message := 'The reorder point must be a whole number'; return;
+  end if;
+  if v_cat.serialized and v_qty <> trunc(v_qty) then
+    action := 'error'; message := format('%s are counted one by one: the quantity must be a whole number', v_cat_name); return;
+  end if;
+  if v_cat.serialized and v_qty > 1000 then
+    action := 'error'; message := 'More than 1,000 frames on one row: check the quantity column'; return;
+  end if;
+  if not v_cat.serialized and v_qty * 2 <> trunc(v_qty * 2) then
+    action := 'error'; message := 'The quantity must be whole or a half'; return;
+  end if;
+  if v_frame is not null and not v_cat.serialized then
+    action := 'error'; message := format('%s aren''t tracked one by one, so they have no frame barcodes', v_cat_name); return;
+  end if;
+  if v_frame_status not in ('in_stock', 'demo') then
+    action := 'error'; message := 'A frame is either in stock or a demo'; return;
+  end if;
+  if v_frame_status = 'demo' and not v_cat.serialized then
+    action := 'error'; message := format('%s aren''t tracked one by one, so they can''t be demos', v_cat_name); return;
+  end if;
+  if v_vendor is not null and char_length(v_vendor) > 100 then
+    action := 'error'; message := 'The vendor name is too long'; return;
+  end if;
+  if v_vendor_sku is not null and char_length(v_vendor_sku) > 60 then
+    action := 'error'; message := 'The vendor SKU is too long'; return;
+  end if;
+
+  -- Every field must be one the category has (or the batch adds), with a
+  -- usable value; a new choice for a dropdown is added when posting.
+  v_fields := import_category_fields(p_batch, v_cat.category_id, v_cat_name);
+  for v_key, v_value in select * from jsonb_each(v_attrs) loop
+    v_def := v_fields -> v_key;
+    if v_def is null then
+      action := 'error'; message := format('%s has no field "%s"', v_cat_name, v_key); return;
+    end if;
+    if jsonb_typeof(v_value) not in ('string', 'number', 'boolean') then
+      action := 'error'; message := format('"%s" isn''t a single value', v_key); return;
+    end if;
+    if v_def ->> 'value_type' = 'number' and import_number(v_value) = 'NaN' then
+      action := 'error'; message := format('%s isn''t a number: "%s"', v_key, v_value #>> '{}'); return;
+    end if;
+    if v_def ->> 'value_type' = 'bool' and import_text(v_value) is not null and import_bool(v_value) is null then
+      action := 'error'; message := format('%s isn''t yes or no: "%s"', v_key, v_value #>> '{}'); return;
+    end if;
+    if v_def ->> 'value_type' = 'enum' and import_text(v_value) is not null
+       and not (v_def -> 'enum_values') ? import_text(v_value) then
+      v_notes := v_notes || format('adds "%s" to %s', import_text(v_value), v_key);
+    end if;
+  end loop;
+  -- Compared and saved the way the product page saves them: numbers as
+  -- numbers, yes/no as true/false.
+  v_attrs := import_typed_attributes(v_fields, v_attrs);
+
+  target_id := import_product_match(v_cat.category_id, v_brand, v_name, v_attrs, v_sku, v_barcode);
+
+  -- Found by name alone, and more than one product has that name: which one
+  -- is meant can't be told.
+  if target_id is not null
+     and not exists (select 1 from products p where p.id = target_id
+                       and (p.sku = v_sku or barcode_canonical(p.barcode) = barcode_canonical(v_barcode)))
+     and (select count(*) from import_product_name_matches(v_cat.category_id, v_brand, v_name, v_attrs, v_sku, v_barcode)) > 1 then
+    target_id := null;
+    action := 'error'; message := 'More than one product here has this name: add a column with the UPC or SKU'; return;
+  end if;
+
+  -- A code already on something else can't be used again.
+  if v_barcode is not null then
+    v_owner := barcode_owner(v_barcode, 'products', target_id);
+    if v_owner is not null then
+      action := 'error'; message := format('UPC %s is already %s', v_barcode, v_owner); return;
+    end if;
+  end if;
+  if v_sku is not null and exists (select 1 from products p where p.sku = v_sku and p.id is distinct from target_id) then
+    action := 'error'; message := format('SKU %s is already another product''s', v_sku); return;
+  end if;
+  if v_frame is not null then
+    -- The product's own frame with this barcode is no clash (it's already here).
+    select u.id into v_unit from product_units u
+     where u.product_id = target_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame);
+    v_owner := barcode_owner(v_frame, 'product_units', v_unit);
+    if v_owner is not null then
+      action := 'error'; message := format('Frame barcode %s is already %s', v_frame, v_owner); return;
+    end if;
+  end if;
+
+  if target_id is null then
+    if exists (select 1 from import_product_name_matches(v_cat.category_id, v_brand, v_name, v_attrs, null, null)) then
+      v_notes := array['same name as a product here, but a different UPC or SKU']::text[] || v_notes;
+    end if;
+    if exists (select 1 from jsonb_array_elements(p_batch.new_categories) n
+                where lower(btrim(n ->> 'name')) = lower(v_cat_name)) then
+      v_notes := array[format('in the new category %s', v_cat_name)] || v_notes;
+    end if;
+    -- Required fields only bind a new product.
+    for v_key in select key from jsonb_each(v_fields) where (value ->> 'required')::boolean loop
+      if import_text(v_attrs -> v_key) is null then
+        action := 'error'; message := format('%s needs %s', v_cat_name, v_key); return;
+      end if;
+    end loop;
+    action := 'new';
+    v_frames := case when v_frame is not null then 1 else coalesce(v_qty, 0)::integer end;
+    message := concat_ws(' · ',
+      'New product',
+      case when v_cat.serialized and v_frames > 0
+           then format('%s frame%s%s', v_frames, case when v_frames = 1 then '' else 's' end,
+                       case when v_frame_status = 'demo' then ' (demo)' else '' end)
+           when not v_cat.serialized and coalesce(v_qty, 0) > 0 then format('%s on hand', trim_scale(v_qty)) end,
+      case when v_vendor is not null and not exists (select 1 from vendors where lower(btrim(name)) = lower(v_vendor))
+           then format('adds vendor %s', v_vendor) end,
+      nullif(array_to_string(v_notes, ' · '), ''));
+    return;
+  end if;
+
+  -- An existing product: only what the file changes. A UPC or SKU that
+  -- belongs to a product in another category is a mix-up, not an update.
+  select * into v_product from products where id = target_id;
+  if v_product.category_id is distinct from v_cat.category_id then
+    action := 'error';
+    message := format('%s is %s in %s, not %s',
+                      coalesce('UPC ' || v_barcode, 'SKU ' || v_sku),
+                      trim(coalesce(v_product.brand || ' ', '') || v_product.name),
+                      (select name from categories where id = v_product.category_id), v_cat_name);
+    target_id := null;
+    return;
+  end if;
+  -- A SKU match whose UPC differs: the product's own UPC is never replaced.
+  if v_barcode is not null and barcode_canonical(v_product.barcode) <> barcode_canonical(v_barcode) then
+    action := 'error';
+    message := format('SKU %s is %s, which has UPC %s, not %s', v_sku,
+                      trim(coalesce(v_product.brand || ' ', '') || v_product.name), v_product.barcode, v_barcode);
+    target_id := null;
+    return;
+  end if;
+  v_notes := '{}';  -- new dropdown choices only come with a new product
+  if v_price is not null and v_price is distinct from v_product.sell_price then
+    v_changes := v_changes || format('price %s → %s', coalesce(v_product.sell_price::text, 'none'), v_price);
+  end if;
+  if v_cost is not null and v_cost is distinct from v_product.cost then
+    v_changes := v_changes || format('cost %s → %s', coalesce(v_product.cost::text, 'none'), v_cost);
+  end if;
+  if v_reorder is not null and v_reorder::integer is distinct from v_product.reorder_point then
+    v_changes := v_changes || format('reorder point %s → %s', coalesce(v_product.reorder_point::text, 'none'), v_reorder);
+  end if;
+  if v_sku is not null and v_sku is distinct from v_product.sku then
+    v_changes := v_changes || format('SKU %s', v_sku);
+  end if;
+  if v_barcode is not null and v_product.barcode is null then
+    v_changes := v_changes || format('UPC %s', v_barcode);
+  end if;
+  if v_vendor is not null then
+    -- A vendor that isn't here yet is added, so it's a change too.
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor);
+    if v_vendor_id is null or v_product.vendor_id is distinct from v_vendor_id then
+      v_changes := v_changes || format('vendor %s', v_vendor);
+    end if;
+  end if;
+  if v_vendor_sku is not null and v_vendor_sku is distinct from v_product.vendor_sku then
+    v_changes := v_changes || format('vendor SKU %s', v_vendor_sku);
+  end if;
+  if v_frame is not null and v_unit is null then
+    v_changes := v_changes || format('adds frame %s%s', v_frame, case when v_frame_status = 'demo' then ' (demo)' else '' end);
+  end if;
+  -- Demo frames (0145) are brought up to the file's count, never past it, so
+  -- a demo list for models already for sale adds its demos once. A demo out
+  -- with a customer ('assigned') still counts.
+  if v_cat.serialized and v_frame is null and v_frame_status = 'demo' and v_qty is not null then
+    select count(*) into v_demo_now from product_units where product_id = target_id and status in ('demo', 'assigned');
+    if v_qty > v_demo_now then
+      v_changes := v_changes || format('adds %s demo frame%s', v_qty - v_demo_now, case when v_qty - v_demo_now = 1 then '' else 's' end);
+    end if;
+  end if;
+
+  -- Stock already here is never added to again: a second file (or the same
+  -- one twice) would count it twice. Counts are corrected with a stock count.
+  if v_qty is not null and v_frame is null and v_frame_status <> 'demo' then
+    select on_hand into v_on_hand from product_stock where product_id = target_id;
+    if v_on_hand is distinct from v_qty then
+      v_notes := v_notes || format('stock stays at %s (file: %s); correct it with a stock count', trim_scale(v_on_hand), trim_scale(v_qty));
+    end if;
+  end if;
+
+  if cardinality(v_changes) = 0 then
+    action := 'skip';
+    message := concat_ws(' · ', 'Already here, no changes', nullif(array_to_string(v_notes, ' · '), ''));
+  else
+    action := 'update';
+    message := concat_ws(' · ', 'Update: ' || array_to_string(v_changes, ', '), nullif(array_to_string(v_notes, ' · '), ''));
+  end if;
+end;
+$$;
+
+-- Posts one product row after it was checked; returns the product. Internal.
+create or replace function import_post_product(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+returns uuid
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_note        text := 'Import IMP-' || p_batch.number;
+  v_category_id uuid := (select id from categories where lower(name) = lower(import_text(p_data -> 'category')));
+  v_attrs       jsonb;
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     integer := import_number(p_data -> 'reorder_point')::integer;
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor_name text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_vendor_id   uuid;
+  v_product_id  uuid := p_target;
+  v_serialized  boolean;
+begin
+  v_attrs := import_typed_attributes(
+    import_category_fields(p_batch, v_category_id, import_text(p_data -> 'category')),
+    coalesce(p_data -> 'attributes', '{}'));
+  if v_product_id is null then
+    perform import_add_enum_values(v_category_id, v_attrs);
+  end if;
+
+  if v_vendor_name is not null then
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor_name);
+    if v_vendor_id is null then
+      insert into vendors (name) values (v_vendor_name) returning id into v_vendor_id;
+    end if;
+  end if;
+
+  if v_product_id is null then
+    insert into products (category_id, brand, name, description, attributes, sell_price, cost,
+                          reorder_point, sku, barcode, vendor_id, vendor_sku)
+    values (v_category_id, import_text(p_data -> 'brand'), import_text(p_data -> 'name'),
+            import_text(p_data -> 'description'), v_attrs, v_price, v_cost, v_reorder, v_sku, v_barcode,
+            v_vendor_id, v_vendor_sku)
+    returning id, is_serialized into v_product_id, v_serialized;
+
+    if not v_serialized and coalesce(v_qty, 0) > 0 then
+      perform receive_stock(v_product_id, v_qty, v_cost, null, v_note);
+    elsif v_serialized and v_frame is null and coalesce(v_qty, 0) > 0 then
+      insert into product_units (product_id, status, note)
+      select v_product_id, v_frame_status, v_note from generate_series(1, v_qty::integer);
+    end if;
+  elsif p_action = 'update' then
+    update products
+       set sell_price    = coalesce(v_price, sell_price),
+           cost          = coalesce(v_cost, cost),
+           reorder_point = coalesce(v_reorder, reorder_point),
+           sku           = coalesce(v_sku, sku),
+           barcode       = coalesce(barcode, v_barcode),
+           vendor_id     = coalesce(v_vendor_id, vendor_id),
+           vendor_sku    = coalesce(v_vendor_sku, vendor_sku)
+     where id = v_product_id;
+  end if;
+
+  -- Demo frames of a product already here: up to the file's count (0145).
+  if p_target is not null and v_frame is null and v_frame_status = 'demo' and coalesce(v_qty, 0) > 0
+     and (select is_serialized from products where id = v_product_id) then
+    insert into product_units (product_id, status, note)
+    select v_product_id, 'demo', v_note
+      from generate_series(1, v_qty::integer - (select count(*)::integer from product_units
+                                                where product_id = v_product_id and status in ('demo', 'assigned')));
+  end if;
+
+  if v_frame is not null and not exists (
+       select 1 from product_units u
+        where u.product_id = v_product_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame)) then
+    insert into product_units (product_id, barcode, status, note)
+    values (v_product_id, v_frame, v_frame_status, v_note);
+  end if;
+
+  return v_product_id;
+end;
+$$;
+
+-- The last 10 digits of a phone number, for matching; null when too short or a
+-- placeholder of one digit (555-555-5555).
+create or replace function import_phone_key(p_phone text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case when char_length(d) >= 7 and right(d, 10) !~ '^(\d)\1*$' then right(d, 10) end
+    from (select regexp_replace(coalesce(p_phone, ''), '\D', '', 'g') as d) digits;
+$$;
+
+-- Whether two first names can be one person's: the same, or one the start of
+-- the other (Pat, Patricia). A missing name only fits a missing name.
+create or replace function import_same_first_name(p_a text, p_b text)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case when a = '' or b = '' then a = b else starts_with(a, b) or starts_with(b, a) end
+    from (select lower(btrim(coalesce(p_a, ''))) as a, lower(btrim(coalesce(p_b, ''))) as b) names;
+$$;
+
+-- The customer already here a row is: same email and first name, else same
+-- phone and full name.
+drop function if exists import_customer_match(text, text);
+create or replace function import_customer_match(p_first text, p_last text, p_email text, p_phone text)
+returns uuid
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    (select c.id from customers c
+      where p_email is not null and lower(btrim(c.email)) = lower(p_email)
+        and import_same_first_name(c.first_name, p_first)
+      order by c.is_active desc, c.created_at limit 1),
+    (select c.id from customers c
+      where import_phone_key(p_phone) is not null and import_phone_key(c.phone_number) = import_phone_key(p_phone)
+        and lower(btrim(coalesce(c.last_name, ''))) = lower(btrim(coalesce(p_last, '')))
+        and import_same_first_name(c.first_name, p_first)
+      order by c.is_active desc, c.created_at limit 1));
+$$;
+
+-- What posting one customer row would do, and why (0144, with the changes above).
+create or replace function import_check_customer(p_data jsonb,
+                                                 out action text, out message text, out target_id uuid)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_first     text := import_text(p_data -> 'first_name');
+  v_last      text := import_text(p_data -> 'last_name');
+  v_phone     text := import_text(p_data -> 'phone');
+  v_email     text := import_text(p_data -> 'email');
+  v_exempt_id text := import_text(p_data -> 'tax_exempt_id');
+  v_notes     text := import_text(p_data -> 'player_notes');
+  v_credit    numeric := import_number(p_data -> 'store_credit');
+  v_card      text := import_text(p_data -> 'gift_card_code');
+  v_card_bal  numeric := import_number(p_data -> 'gift_card_balance');
+  v_r_brand   text := import_text(p_data -> 'racquet_brand');
+  v_r_model   text := import_text(p_data -> 'racquet_model');
+  v_r_grip    text := import_text(p_data -> 'racquet_grip');
+  v_r_barcode text := import_text(p_data -> 'racquet_barcode');
+  v_customer  customers%rowtype;
+  v_owner     text;
+  v_card_id   uuid;
+  v_has_racquet boolean;
+  v_changes   text[] := '{}';
+  v_notes_out text[] := '{}';
+  v_other     text;
+begin
+  if v_first is null and v_last is null then
+    action := 'error'; message := 'No name'; return;
+  end if;
+  if char_length(coalesce(v_first, '')) > 100 or char_length(coalesce(v_last, '')) > 100 then
+    action := 'error'; message := 'The name is too long'; return;
+  end if;
+  if v_email is not null and not is_valid_email(v_email) then
+    action := 'error'; message := format('"%s" isn''t an email address', v_email); return;
+  end if;
+  if v_phone is not null and char_length(v_phone) > 40 then
+    action := 'error'; message := 'The phone number is too long'; return;
+  end if;
+  if v_exempt_id is not null and char_length(v_exempt_id) > 50 then
+    action := 'error'; message := 'The tax exempt ID is too long'; return;
+  end if;
+  if char_length(coalesce(v_notes, '')) > 500 then
+    action := 'error'; message := 'The notes are longer than 500 characters'; return;
+  end if;
+  if v_credit = 'NaN' or v_card_bal = 'NaN' then
+    action := 'error';
+    message := 'Not a number: ' || concat_ws(', ',
+      case when v_credit = 'NaN' then format('store credit "%s"', import_text(p_data -> 'store_credit')) end,
+      case when v_card_bal = 'NaN' then format('gift card balance "%s"', import_text(p_data -> 'gift_card_balance')) end);
+    return;
+  end if;
+  if v_credit < 0 or v_card_bal < 0 or v_credit <> round(v_credit, 2) or v_card_bal <> round(v_card_bal, 2) then
+    action := 'error'; message := 'Store credit and gift card balances must be whole cents, not below zero'; return;
+  end if;
+  if v_credit > 9999999999.99 or v_card_bal > 9999999999.99 then
+    action := 'error'; message := 'A store credit or gift card balance is too big: check the column'; return;
+  end if;
+  if v_card_bal > 0 and v_card is null then
+    action := 'error'; message := 'A gift card balance needs the card''s code'; return;
+  end if;
+  if (v_r_barcode is not null or v_r_grip is not null) and v_r_model is null then
+    action := 'error'; message := 'A racquet needs its model'; return;
+  end if;
+
+  target_id := import_customer_match(v_first, v_last, v_email, v_phone);
+  if target_id is null then
+    -- Someone else with this email or phone: never mixed up with them (0146).
+    select trim(c.first_name || ' ' || c.last_name) into v_other from customers c
+     where v_email is not null and lower(btrim(c.email)) = lower(v_email) limit 1;
+    if v_other is not null then
+      action := 'error';
+      message := format('%s is already %s''s email: fix the name or leave the email blank', v_email, v_other);
+      return;
+    end if;
+    select trim(c.first_name || ' ' || c.last_name) into v_other from customers c
+     where import_phone_key(c.phone_number) = import_phone_key(v_phone) limit 1;
+  end if;
+
+  if v_card is not null then
+    select id into v_card_id from gift_cards where barcode_canonical(code) = barcode_canonical(v_card);
+    if v_card_id is null then
+      v_owner := barcode_owner(v_card, 'gift_cards', null);
+      if v_owner is not null then
+        action := 'error'; message := format('Gift card code %s is already %s', v_card, v_owner); return;
+      end if;
+    end if;
+  end if;
+  if v_r_barcode is not null then
+    v_owner := barcode_owner(v_r_barcode, 'customer_rackets',
+                             (select r.id from customer_rackets r
+                               where r.customer_id = target_id and r.is_active
+                                 and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode)));
+    if v_owner is not null then
+      action := 'error'; message := format('Racquet tag %s is already %s', v_r_barcode, v_owner); return;
+    end if;
+  end if;
+
+  v_has_racquet := v_r_model is not null and exists (
+    select 1 from customer_rackets r
+     where r.customer_id = target_id and r.is_active
+       and ((v_r_barcode is not null and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode))
+            or (v_r_barcode is null and lower(coalesce(r.brand, '')) = lower(coalesce(v_r_brand, ''))
+                and lower(r.model) = lower(v_r_model))));
+
+  if target_id is null then
+    action := 'new';
+    message := concat_ws(' · ', 'New customer',
+      case when v_exempt_id is not null then 'tax exempt' end,
+      case when v_credit > 0 then format('%s store credit', to_char(v_credit, 'FM$999,999,990.00')) end,
+      case when v_card is not null and v_card_id is null
+           then format('gift card %s%s', v_card,
+                       case when v_card_bal > 0 then ' ' || to_char(v_card_bal, 'FM$999,999,990.00') else '' end) end,
+      case when v_card_id is not null then format('gift card %s is already here, left as it is', v_card) end,
+      case when v_r_model is not null then format('racquet %s', trim(coalesce(v_r_brand || ' ', '') || v_r_model)) end,
+      case when v_other is not null then format('same phone as %s, added separately', v_other) end);
+    return;
+  end if;
+
+  select * into v_customer from customers where id = target_id;
+  if v_phone is not null and v_customer.phone_number is null then v_changes := v_changes || 'phone'::text; end if;
+  if v_email is not null and v_customer.email is null then v_changes := v_changes || 'email'::text; end if;
+  if v_notes is not null and v_customer.player_notes is null then v_changes := v_changes || 'notes'::text; end if;
+  if v_card is not null and v_card_id is null then v_changes := v_changes || format('gift card %s', v_card); end if;
+  if v_r_model is not null and not v_has_racquet then
+    v_changes := v_changes || format('racquet %s', trim(coalesce(v_r_brand || ' ', '') || v_r_model));
+  end if;
+  -- Not exempt here may be someone's decision, so an import never turns it on.
+  if v_exempt_id is not null and not v_customer.tax_exempt then
+    v_notes_out := v_notes_out || 'tax exemption not changed: set it on their page'::text;
+  end if;
+  if v_credit > 0 then
+    v_notes_out := v_notes_out || 'store credit not added: they''re already here'::text;
+  end if;
+  if not v_customer.is_active and cardinality(v_changes) > 0 then
+    action := 'error'; message := format('%s %s is inactive', v_customer.first_name, v_customer.last_name); return;
+  end if;
+
+  if cardinality(v_changes) = 0 then
+    action := 'skip';
+    message := concat_ws(' · ', format('Already here (%s %s), no changes', v_customer.first_name, v_customer.last_name),
+                         nullif(array_to_string(v_notes_out, ' · '), ''));
+  else
+    action := 'update';
+    message := concat_ws(' · ', format('%s %s: adds %s', v_customer.first_name, v_customer.last_name,
+                                       array_to_string(v_changes, ', ')),
+                         nullif(array_to_string(v_notes_out, ' · '), ''));
+  end if;
+end;
+$$;
+
+-- Posts one customer row after it was checked; returns the customer. Internal.
+create or replace function import_post_customer(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+returns uuid
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_note      text := 'Import IMP-' || p_batch.number;
+  v_phone     text := import_text(p_data -> 'phone');
+  v_email     text := import_text(p_data -> 'email');
+  v_exempt_id text := import_text(p_data -> 'tax_exempt_id');
+  v_notes     text := import_text(p_data -> 'player_notes');
+  v_credit    numeric := import_number(p_data -> 'store_credit');
+  v_card      text := import_text(p_data -> 'gift_card_code');
+  v_card_bal  numeric := import_number(p_data -> 'gift_card_balance');
+  v_r_model   text := import_text(p_data -> 'racquet_model');
+  v_r_brand   text := import_text(p_data -> 'racquet_brand');
+  v_r_barcode text := import_text(p_data -> 'racquet_barcode');
+  v_id        uuid := p_target;
+  v_card_id   uuid;
+begin
+  if v_id is null then
+    insert into customers (first_name, last_name, phone_number, email, tax_exempt, tax_exempt_id, player_notes)
+    values (coalesce(import_text(p_data -> 'first_name'), ''), coalesce(import_text(p_data -> 'last_name'), ''),
+            v_phone, v_email, v_exempt_id is not null, v_exempt_id, v_notes)
+    returning id into v_id;
+    if v_credit > 0 then
+      perform add_store_credit(v_id, v_credit, v_note);
+    end if;
+  elsif p_action = 'update' then
+    update customers
+       set phone_number  = coalesce(phone_number, v_phone),
+           email         = coalesce(email, v_email),
+           player_notes  = coalesce(player_notes, v_notes)
+     where id = v_id;
+  end if;
+
+  if v_card is not null and not exists (select 1 from gift_cards where barcode_canonical(code) = barcode_canonical(v_card)) then
+    v_card_id := ensure_gift_card(v_card, v_id);
+    if v_card_bal > 0 then
+      perform adjust_gift_card(v_card_id, v_card_bal, v_note);
+    end if;
+  end if;
+
+  if v_r_model is not null and not exists (
+       select 1 from customer_rackets r
+        where r.customer_id = v_id and r.is_active
+          and ((v_r_barcode is not null and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode))
+               or (v_r_barcode is null and lower(coalesce(r.brand, '')) = lower(coalesce(v_r_brand, ''))
+                   and lower(r.model) = lower(v_r_model)))) then
+    insert into customer_rackets (customer_id, brand, model, grip_size, barcode)
+    values (v_id, v_r_brand, v_r_model, import_text(p_data -> 'racquet_grip'), v_r_barcode);
+  end if;
+
+  return v_id;
+end;
+$$;
+
+revoke all on function import_number(jsonb), import_bool(jsonb), import_typed_attributes(jsonb, jsonb),
+  import_product_name_matches(uuid, text, text, jsonb, text, text),
+  import_product_match(uuid, text, text, jsonb, text, text),
+  import_check_product(import_batches, jsonb), import_post_product(import_batches, jsonb, text, uuid),
+  import_phone_key(text), import_same_first_name(text, text), import_customer_match(text, text, text, text),
+  import_check_customer(jsonb), import_post_customer(import_batches, jsonb, text, uuid)
+  from public, anon, authenticated;
+
+-- The lookups above, for shops with thousands of products and customers.
+-- Adding a customer works out their phone key for its index, so staff may run
+-- that one (it only reads the digits it's given).
+grant execute on function import_phone_key(text) to authenticated;
+create index if not exists idx_products_import_name   on products (lower(name), category_id);
+create index if not exists idx_customers_import_email on customers (lower(btrim(email)));
+create index if not exists idx_customers_import_phone on customers (import_phone_key(phone_number));
+
+-- >>> supabase/migrations/0147_import_trial_run.sql
+-- =============================================================================
+-- 0147_import_trial_run.sql — the preview is a trial run of the import
+-- (AceStock, 6E code review: findings 3, 4, 6, 13)
+--
+-- The preview used to check each row against the shop as it was before the
+-- import, so two rows of one file could clash in ways only bringing them in
+-- showed: the whole import then stopped, or a second balance was dropped.
+--   1. import_run_rows goes through a batch once, each row seeing the ones
+--      before it. The preview runs it and undoes it; posting runs it for good.
+--      Both therefore say the same. A row the database refuses becomes an
+--      error row instead of stopping the rest.
+--   2. A second row for the same product or customer, and a code (UPC, SKU,
+--      frame, racquet tag or gift card) already on an earlier row, are errors
+--      naming that row: nothing is dropped without saying so.
+--   3. import_batches.row_count: how many rows the file had. A batch that
+--      didn't fully arrive can't be checked or posted, and rows can't be added
+--      once a batch is posted or cancelled.
+--   4. Customers' details (and the messages that repeat them) are cleared from
+--      the import's rows once it's posted or cancelled; the customers
+--      themselves are kept as usual.
+-- preview_import, post_import and cancel_import are restated; import_check_row,
+-- import_product_key and import_customer_key are no longer needed. Re-runnable.
+-- =============================================================================
+
+alter table import_batches add column if not exists row_count integer;
+alter table import_batches drop constraint if exists ck_import_batches_row_count;
+alter table import_batches add constraint ck_import_batches_row_count check (row_count is null or row_count >= 0);
+comment on column import_batches.row_count is 'How many rows the file had; checked against the rows that arrived (0147)';
+grant insert (row_count) on import_batches to authenticated;
+
+-- Rows only join a batch that's still staged. Locking the batch makes a late
+-- piece of a file wait for a post in progress, and then be refused.
+create or replace function guard_import_rows_staged()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform 1 from import_batches b
+    where b.id in (select distinct batch_id from added_rows)
+    for share;
+  if exists (select 1 from import_batches b
+              where b.id in (select distinct batch_id from added_rows) and b.status <> 'staged') then
+    raise exception 'This import is already posted or cancelled, so rows can''t be added to it';
+  end if;
+  return null;
+end;
+$$;
+revoke all on function guard_import_rows_staged() from public, anon, authenticated;
+
+drop trigger if exists trg_guard_import_rows_staged on import_rows;
+create trigger trg_guard_import_rows_staged after insert on import_rows
+  referencing new table as added_rows
+  for each statement execute function guard_import_rows_staged();
+
+-- The codes on a row, each with what to call it. UPCs, frames, racquet tags
+-- and gift cards share one set, as they do at the register. Internal.
+create or replace function import_row_codes(p_kind text, p_data jsonb)
+returns table (code text, label text, is_product_code boolean)
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select 'code:' || barcode_canonical(import_text(p_data -> f.field)), f.label || ' ' || import_text(p_data -> f.field), f.of_product
+    from (values ('product', 'barcode', 'UPC', true), ('product', 'frame_barcode', 'Frame barcode', false),
+                 ('customer', 'racquet_barcode', 'Racquet tag', false), ('customer', 'gift_card_code', 'Gift card code', false))
+         f(kind, field, label, of_product)
+   where f.kind = p_kind and import_text(p_data -> f.field) is not null
+  union all
+  select 'sku:' || import_text(p_data -> 'sku'), 'SKU ' || import_text(p_data -> 'sku'), true
+   where p_kind = 'product' and import_text(p_data -> 'sku') is not null;
+$$;
+
+-- Goes through a locked batch's rows in file order, bringing each in, and
+-- returns what each did, in the same order. A trial run leaves nothing
+-- behind: rows that change something already in the shop are undone straight
+-- away (so a register never waits on the whole file), the rest at the end.
+-- Lookups always use the indexes (enable_seqscan): a new shop's tables start
+-- empty, and a plan made for an empty table gets slower with every row added.
+-- Internal.
+create or replace function import_run_rows(p_batch import_batches, p_trial boolean,
+                                            out row_nos integer[], out actions text[],
+                                            out messages text[], out targets uuid[])
+language plpgsql
+set search_path = public, pg_temp
+set enable_seqscan = off
+as $$
+declare
+  c_undo     constant text := 'IMPUN';  -- our own code for undoing a trial
+  v_batch    import_batches%rowtype := p_batch;
+  v_row      import_rows%rowtype;
+  v_check    record;
+  v_code     record;
+  v_action   text;
+  v_message  text;
+  v_target   uuid;
+  v_pos      integer;
+  v_made     boolean;
+  -- Products and customers earlier rows were for, and whether the file made them.
+  v_seen     uuid[] := '{}';
+  v_seen_row integer[] := '{}';
+  v_seen_new boolean[] := '{}';
+  -- Codes earlier rows used, with the row and what it was for.
+  v_codes    text[] := '{}';
+  v_code_row integer[] := '{}';
+  v_code_of  uuid[] := '{}';
+begin
+  row_nos := '{}'; actions := '{}'; messages := '{}'; targets := '{}';
+
+  begin
+    -- Only categories the shop doesn't have yet are new (and said to be).
+    select coalesce(jsonb_agg(n), '[]') into v_batch.new_categories
+      from jsonb_array_elements(p_batch.new_categories) n
+     where not exists (select 1 from categories c where lower(c.name) = lower(btrim(n ->> 'name')));
+    perform import_add_categories_and_fields(v_batch);
+
+    for v_row in select * from import_rows where batch_id = p_batch.id order by row_no loop
+      v_action := null; v_message := null; v_target := null; v_made := false;
+      begin
+        if v_row.kind = 'customer' then
+          select * into v_check from import_check_customer(v_row.data);
+        else
+          select * into v_check from import_check_product(v_batch, v_row.data);
+        end if;
+        v_action := v_check.action; v_message := v_check.message; v_target := v_check.target_id;
+
+        -- Already on an earlier row? Only another barcoded frame of the same
+        -- racquet may be.
+        v_pos := array_position(v_seen, v_target);
+        if v_action <> 'error' and v_target is not null and v_pos is not null then
+          if v_row.kind = 'product' and import_text(v_row.data -> 'frame_barcode') is not null then
+            v_message := format('Another frame of row %s''s product', v_seen_row[v_pos]);
+            v_made := v_seen_new[v_pos];
+          else
+            v_action := 'error';
+            v_message := format('Same %s as row %s', v_row.kind, v_seen_row[v_pos]);
+          end if;
+        end if;
+        if v_action <> 'error' then
+          for v_code in select * from import_row_codes(v_row.kind, v_row.data) loop
+            v_pos := array_position(v_codes, v_code.code);
+            if v_pos is not null and not (v_code.is_product_code and v_code_of[v_pos] is not distinct from v_target) then
+              v_action := 'error';
+              v_message := format('%s is also on row %s', v_code.label, v_code_row[v_pos]);
+              exit;
+            end if;
+          end loop;
+        end if;
+
+        if v_action in ('new', 'update') then
+          v_made := v_made or v_action = 'new';
+          if v_row.kind = 'customer' then
+            v_target := import_post_customer(v_batch, v_row.data, v_action, v_target);
+          else
+            v_target := import_post_product(v_batch, v_row.data, v_action, v_target);
+          end if;
+          if p_trial and not v_made then
+            raise exception using errcode = c_undo, message = 'undo';
+          end if;
+        end if;
+      exception
+        when others then
+          if sqlstate = c_undo then
+            null;  -- the trial of one row is undone; what it would do stands
+          elsif left(sqlstate, 2) in ('40', '53', '55', '57') then
+            raise;  -- the database is busy or stopping: not the row's fault
+          else
+            v_action := 'error'; v_message := sqlerrm;
+          end if;
+      end;
+
+      if v_action = 'error' then
+        v_target := null;
+      else
+        if array_position(v_seen, v_target) is null then
+          v_seen := array_append(v_seen, v_target);
+          v_seen_row := array_append(v_seen_row, v_row.row_no);
+          v_seen_new := array_append(v_seen_new, v_made);
+        end if;
+        for v_code in select * from import_row_codes(v_row.kind, v_row.data) loop
+          v_codes := array_append(v_codes, v_code.code);
+          v_code_row := array_append(v_code_row, v_row.row_no);
+          v_code_of := array_append(v_code_of, v_target);
+        end loop;
+      end if;
+      row_nos := array_append(row_nos, v_row.row_no);
+      actions := array_append(actions, v_action);
+      messages := array_append(messages, v_message);
+      -- What a trial makes is gone afterwards, so it's never named.
+      targets := array_append(targets, case when p_trial and v_made then null else v_target end);
+    end loop;
+
+    if p_trial then
+      raise exception using errcode = c_undo, message = 'undo';
+    end if;
+  exception
+    when sqlstate 'IMPUN' then null;
+  end;
+end;
+$$;
+
+-- Saves what each row does and returns the totals. Internal.
+create or replace function import_save_results(p_batch_id uuid, p_row_nos integer[], p_actions text[],
+                                                p_messages text[], p_targets uuid[])
+returns jsonb
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_summary jsonb;
+begin
+  update import_rows r
+     set action = x.action, message = x.message, target_id = x.target_id
+    from unnest(p_row_nos, p_actions, p_messages, p_targets) x(row_no, action, message, target_id)
+   where r.batch_id = p_batch_id and r.row_no = x.row_no;
+  select jsonb_build_object(
+           'new',    count(*) filter (where a = 'new'),
+           'update', count(*) filter (where a = 'update'),
+           'skip',   count(*) filter (where a = 'skip'),
+           'error',  count(*) filter (where a = 'error'))
+    into v_summary from unnest(p_actions) a;
+  update import_batches set summary = v_summary where id = p_batch_id;
+  return v_summary;
+end;
+$$;
+
+-- Every row of the file must have arrived. Internal.
+create or replace function import_check_complete(p_batch import_batches)
+returns void
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_rows integer := (select count(*) from import_rows where batch_id = p_batch.id);
+begin
+  if p_batch.row_count is not null and v_rows <> p_batch.row_count then
+    raise exception 'Only % of the file''s % rows arrived. Cancel IMP-% and check the file again',
+      v_rows, p_batch.row_count, p_batch.number;
+  end if;
+end;
+$$;
+
+-- A finished import keeps no customer details: only what each row did. Internal.
+create or replace function import_clear_customer_rows(p_batch_id uuid)
+returns void
+language sql
+set search_path = public, pg_temp
+as $$
+  update import_rows set data = '{}', message = null where batch_id = p_batch_id and kind = 'customer';
+$$;
+
+create or replace function preview_import(p_batch_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch import_batches%rowtype := import_lock_batch(p_batch_id);
+  v_run   record;
+begin
+  perform import_check_complete(v_batch);
+  perform import_check_batch(v_batch);
+  select * into v_run from import_run_rows(v_batch, true);
+  return import_save_results(p_batch_id, v_run.row_nos, v_run.actions, v_run.messages, v_run.targets);
+end;
+$$;
+
+comment on function preview_import(uuid) is
+  'A trial run of a staged import: what each row would do (new / update / skip / error), and the totals. Changes nothing in the shop. Admins only (0147).';
+
+create or replace function post_import(p_batch_id uuid, p_skip_errors boolean default false)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch   import_batches%rowtype := import_lock_batch(p_batch_id);
+  v_run     record;
+  v_errors  integer;
+  v_summary jsonb;
+begin
+  perform import_check_complete(v_batch);
+  perform import_check_batch(v_batch);
+  select * into v_run from import_run_rows(v_batch, false);
+  v_summary := import_save_results(p_batch_id, v_run.row_nos, v_run.actions, v_run.messages, v_run.targets);
+  -- Rows with errors stop everything unless they're to be left out.
+  v_errors := (v_summary ->> 'error')::integer;
+  if v_errors > 0 and not coalesce(p_skip_errors, false) then
+    raise exception '% row% of this import can''t be brought in; fix them or leave them out',
+      v_errors, case when v_errors = 1 then '' else 's' end;
+  end if;
+  update import_batches
+     set status = 'posted', posted_by = auth.uid(), posted_at = now()
+   where id = p_batch_id;
+  perform import_clear_customer_rows(p_batch_id);
+  return v_summary;
+end;
+$$;
+
+comment on function post_import(uuid, boolean) is
+  'Brings a staged import into the shop in one go: new categories and fields, products with their stock and frames, and customers with their opening balances and racquets. Admins only (0143, 0144, 0147).';
+
+create or replace function cancel_import(p_batch_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform import_lock_batch(p_batch_id);
+  update import_batches
+     set status = 'cancelled', cancelled_by = auth.uid(), cancelled_at = now()
+   where id = p_batch_id;
+  perform import_clear_customer_rows(p_batch_id);
+end;
+$$;
+
+drop function if exists import_check_row(import_batches, text, jsonb);
+drop function if exists import_product_key(jsonb);
+drop function if exists import_customer_key(jsonb);
+
+-- Imports already finished.
+update import_rows r set data = '{}', message = null
+  from import_batches b
+ where b.id = r.batch_id and b.status <> 'staged' and r.kind = 'customer' and r.data <> '{}';
+
+revoke all on function import_row_codes(text, jsonb), import_run_rows(import_batches, boolean),
+  import_save_results(uuid, integer[], text[], text[], uuid[]), import_check_complete(import_batches),
+  import_clear_customer_rows(uuid)
+  from public, anon, authenticated;
+revoke all on function preview_import(uuid), post_import(uuid, boolean), cancel_import(uuid) from public, anon;
+grant execute on function preview_import(uuid), post_import(uuid, boolean), cancel_import(uuid) to authenticated;
+
+-- >>> supabase/migrations/0148_protect_strings_category.sql
+-- =============================================================================
+-- 0148_protect_strings_category.sql — the Strings category stays (AceStock, 6E
+-- code review: finding 8)
+--
+-- String jobs, player profiles and string pricing find strings by the category
+-- named 'Strings' (0042, 0133, 0136). Renaming or deleting it would stop every
+-- string job, and the setup checklist invites admins to tidy the starter
+-- categories, so the database refuses both. Every other category can still be
+-- renamed, and deleted while nothing uses it. Re-runnable.
+-- =============================================================================
+
+create or replace function guard_strings_category()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if old.name = 'Strings' and (tg_op = 'DELETE' or new.name is distinct from old.name) then
+    raise exception 'String jobs use the Strings category, so it can''t be renamed or deleted';
+  end if;
+  return case when tg_op = 'DELETE' then old else new end;
+end;
+$$;
+revoke all on function guard_strings_category() from public, anon, authenticated;
+
+drop trigger if exists trg_guard_strings_category on categories;
+create trigger trg_guard_strings_category before update of name or delete on categories
+  for each row execute function guard_strings_category();
+
+-- >>> supabase/migrations/0149_import_review_small_fixes.sql
+-- =============================================================================
+-- 0149_import_review_small_fixes.sql — smaller import fixes (AceStock, 6E code
+-- review: finding 14)
+--
+--   1. One category lookup for the whole import, import_category_id(): spaces
+--      around the name don't matter, and when two categories differ only in
+--      case ("Bags" and "bags") the one written exactly as in the file wins
+--      (before, such a pair broke the import or one was picked at random).
+--   2. A new category's "track each item" must be true or false.
+--   3. Posting locks the products and customers it changes up front, in the
+--      order a sale locks them, so the two can't deadlock.
+--   4. Price history names the import: source 'import', not 'edit'.
+--   5. A new gift card's code must be 4 to 60 characters.
+--   6. Saved column choices keep who changed them last (updated_by was only
+--      ever the person who first saved them).
+--
+-- Functions are restated from 0134, 0142, 0143, 0146 and 0147 with only those
+-- changes. Re-runnable.
+-- =============================================================================
+
+-- 1. The category a name in the file means ------------------------------------------------
+create or replace function import_category_id(p_name text)
+returns uuid
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select c.id from categories c
+   where lower(btrim(c.name)) = lower(btrim(p_name))
+   order by c.name = btrim(p_name) desc, c.sort_order, c.id
+   limit 1;
+$$;
+revoke all on function import_category_id(text) from public, anon, authenticated;
+
+create or replace function import_category(p_batch import_batches, p_name text, OUT category_id uuid, OUT serialized boolean, OUT is_known boolean)
+ RETURNS record
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+begin
+  is_known := false;
+  category_id := import_category_id(p_name);
+  if category_id is not null then
+    is_known := true;
+    select c.serialized_default into serialized from categories c where c.id = category_id;
+    return;
+  end if;
+  select coalesce((n ->> 'serialized')::boolean, false) into serialized
+    from jsonb_array_elements(p_batch.new_categories) n
+   where lower(btrim(n ->> 'name')) = lower(p_name)
+   limit 1;
+  is_known := serialized is not null;
+end;
+$function$;
+
+-- The batch's own new fields are added to their categories before any row is
+-- checked (0147), so the category's fields are all there is: reading the batch
+-- as well gave them to a category whose name differs only in case.
+create or replace function import_category_fields(p_batch import_batches, p_category_id uuid, p_category_name text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+  select coalesce(jsonb_object_agg(a.name, jsonb_build_object('value_type', a.value_type, 'required', a.required,
+                                                              'enum_values', coalesce(a.enum_values, '[]'))), '{}')
+    from attribute_defs a
+   where a.category_id = p_category_id;
+$function$;
+
+create or replace function import_add_categories_and_fields(p_batch import_batches)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_el  jsonb;
+  v_cat uuid;
+begin
+  for v_el in select * from jsonb_array_elements(p_batch.new_categories) loop
+    if import_category_id(v_el ->> 'name') is null then
+      insert into categories (name, sort_order, serialized_default)
+      values (btrim(v_el ->> 'name'),
+              coalesce((select max(sort_order) + 1 from categories), 0),
+              coalesce((v_el ->> 'serialized')::boolean, false));
+    end if;
+  end loop;
+
+  for v_el in select * from jsonb_array_elements(p_batch.new_attributes) loop
+    v_cat := import_category_id(v_el ->> 'category');
+    if v_cat is null then
+      raise exception 'The new field % is for the category %, which isn''t set up',
+        v_el ->> 'name', v_el ->> 'category';
+    end if;
+    insert into attribute_defs (category_id, name, value_type, unit, required, enum_values, sort_order)
+    values (v_cat, v_el ->> 'name', v_el ->> 'value_type', nullif(btrim(v_el ->> 'unit'), ''), false,
+            case when v_el ->> 'value_type' = 'enum' then '[]'::jsonb end,
+            coalesce((select max(sort_order) + 1 from attribute_defs where category_id = v_cat), 1))
+    on conflict (category_id, name) do nothing;
+  end loop;
+end;
+$function$;
+
+create or replace function import_post_product(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_note        text := 'Import IMP-' || p_batch.number;
+  v_category_id uuid := import_category_id(import_text(p_data -> 'category'));
+  v_attrs       jsonb;
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     integer := import_number(p_data -> 'reorder_point')::integer;
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor_name text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_vendor_id   uuid;
+  v_product_id  uuid := p_target;
+  v_serialized  boolean;
+begin
+  v_attrs := import_typed_attributes(
+    import_category_fields(p_batch, v_category_id, import_text(p_data -> 'category')),
+    coalesce(p_data -> 'attributes', '{}'));
+  if v_product_id is null then
+    perform import_add_enum_values(v_category_id, v_attrs);
+  end if;
+
+  if v_vendor_name is not null then
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor_name);
+    if v_vendor_id is null then
+      insert into vendors (name) values (v_vendor_name) returning id into v_vendor_id;
+    end if;
+  end if;
+
+  if v_product_id is null then
+    insert into products (category_id, brand, name, description, attributes, sell_price, cost,
+                          reorder_point, sku, barcode, vendor_id, vendor_sku)
+    values (v_category_id, import_text(p_data -> 'brand'), import_text(p_data -> 'name'),
+            import_text(p_data -> 'description'), v_attrs, v_price, v_cost, v_reorder, v_sku, v_barcode,
+            v_vendor_id, v_vendor_sku)
+    returning id, is_serialized into v_product_id, v_serialized;
+
+    if not v_serialized and coalesce(v_qty, 0) > 0 then
+      perform receive_stock(v_product_id, v_qty, v_cost, null, v_note);
+    elsif v_serialized and v_frame is null and coalesce(v_qty, 0) > 0 then
+      insert into product_units (product_id, status, note)
+      select v_product_id, v_frame_status, v_note from generate_series(1, v_qty::integer);
+    end if;
+  elsif p_action = 'update' then
+    update products
+       set sell_price    = coalesce(v_price, sell_price),
+           cost          = coalesce(v_cost, cost),
+           reorder_point = coalesce(v_reorder, reorder_point),
+           sku           = coalesce(v_sku, sku),
+           barcode       = coalesce(barcode, v_barcode),
+           vendor_id     = coalesce(v_vendor_id, vendor_id),
+           vendor_sku    = coalesce(v_vendor_sku, vendor_sku)
+     where id = v_product_id;
+  end if;
+
+  -- Demo frames of a product already here: up to the file's count (0145).
+  if p_target is not null and v_frame is null and v_frame_status = 'demo' and coalesce(v_qty, 0) > 0
+     and (select is_serialized from products where id = v_product_id) then
+    insert into product_units (product_id, status, note)
+    select v_product_id, 'demo', v_note
+      from generate_series(1, v_qty::integer - (select count(*)::integer from product_units
+                                                where product_id = v_product_id and status in ('demo', 'assigned')));
+  end if;
+
+  if v_frame is not null and not exists (
+       select 1 from product_units u
+        where u.product_id = v_product_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame)) then
+    insert into product_units (product_id, barcode, status, note)
+    values (v_product_id, v_frame, v_frame_status, v_note);
+  end if;
+
+  return v_product_id;
+end;
+$function$;
+
+create or replace function import_run_rows(p_batch import_batches, p_trial boolean, OUT row_nos integer[], OUT actions text[], OUT messages text[], OUT targets uuid[])
+ RETURNS record
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+ SET enable_seqscan TO 'off'
+AS $function$
+declare
+  c_undo     constant text := 'IMPUN';  -- our own code for undoing a trial
+  v_batch    import_batches%rowtype := p_batch;
+  v_row      import_rows%rowtype;
+  v_check    record;
+  v_code     record;
+  v_action   text;
+  v_message  text;
+  v_target   uuid;
+  v_pos      integer;
+  v_made     boolean;
+  -- Products and customers earlier rows were for, and whether the file made them.
+  v_seen     uuid[] := '{}';
+  v_seen_row integer[] := '{}';
+  v_seen_new boolean[] := '{}';
+  -- Codes earlier rows used, with the row and what it was for.
+  v_codes    text[] := '{}';
+  v_code_row integer[] := '{}';
+  v_code_of  uuid[] := '{}';
+begin
+  row_nos := '{}'; actions := '{}'; messages := '{}'; targets := '{}';
+
+  begin
+    -- Only categories the shop doesn't have yet are new (and said to be).
+    select coalesce(jsonb_agg(n), '[]') into v_batch.new_categories
+      from jsonb_array_elements(p_batch.new_categories) n
+     where import_category_id(n ->> 'name') is null;
+    perform import_add_categories_and_fields(v_batch);
+
+    for v_row in select * from import_rows where batch_id = p_batch.id order by row_no loop
+      v_action := null; v_message := null; v_target := null; v_made := false;
+      begin
+        if v_row.kind = 'customer' then
+          select * into v_check from import_check_customer(v_row.data);
+        else
+          select * into v_check from import_check_product(v_batch, v_row.data);
+        end if;
+        v_action := v_check.action; v_message := v_check.message; v_target := v_check.target_id;
+
+        -- Already on an earlier row? Only another barcoded frame of the same
+        -- racquet may be.
+        v_pos := array_position(v_seen, v_target);
+        if v_action <> 'error' and v_target is not null and v_pos is not null then
+          if v_row.kind = 'product' and import_text(v_row.data -> 'frame_barcode') is not null then
+            v_message := format('Another frame of row %s''s product', v_seen_row[v_pos]);
+            v_made := v_seen_new[v_pos];
+          else
+            v_action := 'error';
+            v_message := format('Same %s as row %s', v_row.kind, v_seen_row[v_pos]);
+          end if;
+        end if;
+        if v_action <> 'error' then
+          for v_code in select * from import_row_codes(v_row.kind, v_row.data) loop
+            v_pos := array_position(v_codes, v_code.code);
+            if v_pos is not null and not (v_code.is_product_code and v_code_of[v_pos] is not distinct from v_target) then
+              v_action := 'error';
+              v_message := format('%s is also on row %s', v_code.label, v_code_row[v_pos]);
+              exit;
+            end if;
+          end loop;
+        end if;
+
+        if v_action in ('new', 'update') then
+          v_made := v_made or v_action = 'new';
+          if v_row.kind = 'customer' then
+            v_target := import_post_customer(v_batch, v_row.data, v_action, v_target);
+          else
+            v_target := import_post_product(v_batch, v_row.data, v_action, v_target);
+          end if;
+          if p_trial and not v_made then
+            raise exception using errcode = c_undo, message = 'undo';
+          end if;
+        end if;
+      exception
+        when others then
+          if sqlstate = c_undo then
+            null;  -- the trial of one row is undone; what it would do stands
+          elsif left(sqlstate, 2) in ('40', '53', '55', '57') then
+            raise;  -- the database is busy or stopping: not the row's fault
+          else
+            v_action := 'error'; v_message := sqlerrm;
+          end if;
+      end;
+
+      if v_action = 'error' then
+        v_target := null;
+      else
+        if array_position(v_seen, v_target) is null then
+          v_seen := array_append(v_seen, v_target);
+          v_seen_row := array_append(v_seen_row, v_row.row_no);
+          v_seen_new := array_append(v_seen_new, v_made);
+        end if;
+        for v_code in select * from import_row_codes(v_row.kind, v_row.data) loop
+          v_codes := array_append(v_codes, v_code.code);
+          v_code_row := array_append(v_code_row, v_row.row_no);
+          v_code_of := array_append(v_code_of, v_target);
+        end loop;
+      end if;
+      row_nos := array_append(row_nos, v_row.row_no);
+      actions := array_append(actions, v_action);
+      messages := array_append(messages, v_message);
+      -- What a trial makes is gone afterwards, so it's never named.
+      targets := array_append(targets, case when p_trial and v_made then null else v_target end);
+    end loop;
+
+    if p_trial then
+      raise exception using errcode = c_undo, message = 'undo';
+    end if;
+  exception
+    when sqlstate 'IMPUN' then null;
+  end;
+end;
+$function$;
+
+-- 2. The batch's own additions --------------------------------------------------------------
+create or replace function import_check_batch(p_batch import_batches)
+ RETURNS void
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_el jsonb;
+begin
+  for v_el in select * from jsonb_array_elements(p_batch.new_categories) loop
+    if jsonb_typeof(v_el) <> 'object' or char_length(coalesce(btrim(v_el ->> 'name'), '')) not between 1 and 60 then
+      raise exception 'A new category needs a name of 1 to 60 characters';
+    end if;
+    if v_el ? 'serialized' and jsonb_typeof(v_el -> 'serialized') <> 'boolean' then
+      raise exception 'The new category % must say true or false for tracking each item on its own', btrim(v_el ->> 'name');
+    end if;
+  end loop;
+  for v_el in select * from jsonb_array_elements(p_batch.new_attributes) loop
+    if jsonb_typeof(v_el) <> 'object'
+       or coalesce(v_el ->> 'name', '') !~ '^[a-z][a-z0-9_]{0,39}$'
+       or coalesce(v_el ->> 'value_type', '') not in ('number', 'text', 'enum', 'bool')
+       or char_length(coalesce(btrim(v_el ->> 'category'), '')) = 0
+       or char_length(coalesce(v_el ->> 'unit', '')) > 20 then
+      raise exception 'A new field needs a category, a name like head_size and a type (number, text, enum or bool)';
+    end if;
+  end loop;
+end;
+$function$;
+
+-- 3. Posting ------------------------------------------------------------------------------------
+create or replace function post_import(p_batch_id uuid, p_skip_errors boolean DEFAULT false)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_batch   import_batches%rowtype := import_lock_batch(p_batch_id);
+  v_run     record;
+  v_errors  integer;
+  v_summary jsonb;
+begin
+  perform import_check_complete(v_batch);
+  perform import_check_batch(v_batch);
+  -- Everything the preview says this import changes, locked before any row is
+  -- posted, in the order a sale locks (products, then customers, each by id),
+  -- so an import and a sale never wait on each other (0149).
+  perform 1 from products
+   where id in (select target_id from import_rows where batch_id = p_batch_id and kind = 'product' and action = 'update')
+   order by id for no key update;
+  perform 1 from customers
+   where id in (select target_id from import_rows where batch_id = p_batch_id and kind = 'customer' and action = 'update')
+   order by id for no key update;
+  -- Price history says the change came from an import.
+  perform set_config('acestock.cost_source', 'import', true);
+  select * into v_run from import_run_rows(v_batch, false);
+  perform set_config('acestock.cost_source', '', true);
+  v_summary := import_save_results(p_batch_id, v_run.row_nos, v_run.actions, v_run.messages, v_run.targets);
+  -- Rows with errors stop everything unless they're to be left out.
+  v_errors := (v_summary ->> 'error')::integer;
+  if v_errors > 0 and not coalesce(p_skip_errors, false) then
+    raise exception '% row% of this import can''t be brought in; fix them or leave them out',
+      v_errors, case when v_errors = 1 then '' else 's' end;
+  end if;
+  update import_batches
+     set status = 'posted', posted_by = auth.uid(), posted_at = now()
+   where id = p_batch_id;
+  perform import_clear_customer_rows(p_batch_id);
+  return v_summary;
+end;
+$function$;
+
+-- 4. Price history --------------------------------------------------------------------------------
+alter table product_price_changes drop constraint if exists product_price_changes_source_check;
+alter table product_price_changes add constraint product_price_changes_source_check
+  check (source in ('created', 'edit', 'receiving', 'import'));
+
+create or replace function log_product_price_change()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_source text := case when current_setting('acestock.cost_source', true) in ('receiving', 'import')
+                        then current_setting('acestock.cost_source', true) else 'edit' end;
+begin
+  -- A new product: its first price and cost (0134).
+  if tg_op = 'INSERT' then
+    if new.sell_price is not null then
+      insert into product_price_changes (product_id, field, old_value, new_value, source)
+      values (new.id, 'sell_price', null, new.sell_price, 'created');
+    end if;
+    if new.cost is not null then
+      insert into product_price_changes (product_id, field, old_value, new_value, source)
+      values (new.id, 'cost', null, new.cost, 'created');
+    end if;
+    return null;
+  end if;
+  if new.sell_price is distinct from old.sell_price then
+    insert into product_price_changes (product_id, field, old_value, new_value, source)
+    values (new.id, 'sell_price', old.sell_price, new.sell_price, v_source);
+  end if;
+  if new.cost is distinct from old.cost then
+    insert into product_price_changes (product_id, field, old_value, new_value, source)
+    values (new.id, 'cost', old.cost, new.cost, v_source);
+  end if;
+  return null;
+end;
+$function$;
+
+-- 5. Customers -------------------------------------------------------------------------------------
+create or replace function import_post_customer(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_note      text := 'Import IMP-' || p_batch.number;
+  v_phone     text := import_text(p_data -> 'phone');
+  v_email     text := import_text(p_data -> 'email');
+  v_exempt_id text := import_text(p_data -> 'tax_exempt_id');
+  v_notes     text := import_text(p_data -> 'player_notes');
+  v_credit    numeric := import_number(p_data -> 'store_credit');
+  v_card      text := import_text(p_data -> 'gift_card_code');
+  v_card_bal  numeric := import_number(p_data -> 'gift_card_balance');
+  v_r_model   text := import_text(p_data -> 'racquet_model');
+  v_r_brand   text := import_text(p_data -> 'racquet_brand');
+  v_r_barcode text := import_text(p_data -> 'racquet_barcode');
+  v_id        uuid := p_target;
+  v_card_id   uuid;
+begin
+  if v_id is null then
+    insert into customers (first_name, last_name, phone_number, email, tax_exempt, tax_exempt_id, player_notes)
+    values (coalesce(import_text(p_data -> 'first_name'), ''), coalesce(import_text(p_data -> 'last_name'), ''),
+            v_phone, v_email, v_exempt_id is not null, v_exempt_id, v_notes)
+    returning id into v_id;
+    if v_credit > 0 then
+      perform add_store_credit(v_id, v_credit, v_note);
+    end if;
+  elsif p_action = 'update' then
+    update customers
+       set phone_number  = coalesce(phone_number, v_phone),
+           email         = coalesce(email, v_email),
+           player_notes  = coalesce(player_notes, v_notes)
+     where id = v_id;
+  end if;
+
+  if v_card is not null and not exists (select 1 from gift_cards where barcode_canonical(code) = barcode_canonical(v_card)) then
+    if char_length(v_card) not between 4 and 60 then
+      raise exception 'Gift card code % must be 4 to 60 characters: a short code is easy to guess', v_card;
+    end if;
+    v_card_id := ensure_gift_card(v_card, v_id);
+    if v_card_bal > 0 then
+      perform adjust_gift_card(v_card_id, v_card_bal, v_note);
+    end if;
+  end if;
+
+  if v_r_model is not null and not exists (
+       select 1 from customer_rackets r
+        where r.customer_id = v_id and r.is_active
+          and ((v_r_barcode is not null and barcode_canonical(r.barcode) = barcode_canonical(v_r_barcode))
+               or (v_r_barcode is null and lower(coalesce(r.brand, '')) = lower(coalesce(v_r_brand, ''))
+                   and lower(r.model) = lower(v_r_model)))) then
+    insert into customer_rackets (customer_id, brand, model, grip_size, barcode)
+    values (v_id, v_r_brand, v_r_model, import_text(p_data -> 'racquet_grip'), v_r_barcode);
+  end if;
+
+  return v_id;
+end;
+$function$;
+
+-- 6. Saved column choices ----------------------------------------------------------------------------
+create or replace function set_import_mapping_updated_by()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  new.updated_by := auth.uid();
+  return new;
+end;
+$$;
+revoke all on function set_import_mapping_updated_by() from public, anon, authenticated;
+
+drop trigger if exists trg_import_mappings_updated_by on import_mappings;
+create trigger trg_import_mappings_updated_by before update on import_mappings
+  for each row execute function set_import_mapping_updated_by();
+
+-- >>> supabase/migrations/0150_set_setup_step.sql
+-- =============================================================================
+-- 0150_set_setup_step.sql — ticking one setup step (AceStock, 6E code review:
+-- finding 15)
+--
+-- The setup page saved the whole list of ticked steps, so two admins (or two
+-- tabs) ticking different steps at once could lose one tick. set_setup_step()
+-- adds or takes off just the one. It runs with the caller's rights: the
+-- settings row's own policy decides who may (admins), and it returns false
+-- when nothing was saved. Re-runnable.
+-- =============================================================================
+
+create or replace function set_setup_step(p_step text, p_checked boolean)
+returns boolean
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+begin
+  update settings
+     set setup_checked_steps = case when p_checked then array_append(array_remove(setup_checked_steps, p_step), p_step)
+                                    else array_remove(setup_checked_steps, p_step) end,
+         updated_at = now()
+   where id;
+  return found;
+end;
+$$;
+comment on function set_setup_step(text, boolean) is
+  'Ticks one setup step off by hand, or undoes it (6E); false when nothing was saved (not an admin)';
+
+revoke all on function set_setup_step(text, boolean) from public, anon;
+grant execute on function set_setup_step(text, boolean) to authenticated;
+
+-- >>> supabase/migrations/0151_group_discount_record.sql
+-- =============================================================================
+-- 0151_group_discount_record.sql — group discounts on a changed price
+-- (AceStock, 6B leftovers from the 6E code review: finding 16)
+--
+-- A group's percent comes off the catalog price, not the typed one (0139).
+-- When staff typed another price, two things were a little off; the money was
+-- always right:
+--   1. The sale kept the group's percent, so a $20 string sold at $18 with $2
+--      off read "10% off". It now keeps what came off this line: "$2.00 off".
+--   2. When the typed price was below the group's discount, only the part that
+--      fitted was added back before measuring against the staff limit, so it
+--      counted too much against staff. All of the group's discount is now.
+--
+-- Both functions are restated from 0139 with only those changes. Re-runnable.
+-- =============================================================================
+
+create or replace function group_line_price(p_line jsonb, p_customer_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_group_id uuid := nullif(p_line->>'group_id', '')::uuid;
+  v_group    customer_groups%rowtype;
+  v_price    numeric;
+  v_labor    numeric;
+  v_list     numeric;
+  v_each     numeric;
+  v_full     numeric;  -- the group's whole cut, before it's held to the line's price
+  v_entered  numeric;
+begin
+  if v_group_id is null then
+    return null;
+  end if;
+  if nullif(p_line->>'gift_card_id', '') is not null then
+    raise exception 'A gift card sale can''t have a group price';
+  end if;
+  select * into v_group from customer_groups where id = v_group_id;
+  if not found then
+    raise exception 'That group is no longer on file: take the group price off and try again';
+  end if;
+  if not v_group.is_active then
+    raise exception '% is no longer active: take the group price off and try again', v_group.name;
+  end if;
+  if p_customer_id is null
+     or not exists (select 1 from customer_group_members m
+                     where m.group_id = v_group_id and m.customer_id = p_customer_id) then
+    raise exception 'The customer on this ticket isn''t in %: take the group price off and try again', v_group.name;
+  end if;
+
+  v_price := (p_line->>'unit_price')::numeric;
+  if nullif(p_line->>'product_id', '') is not null then
+    -- Off the catalog price, never the typed one, so typing a higher price
+    -- can't make the group take more off (0139); and never more than the line.
+    select sell_price into v_list from products where id = nullif(p_line->>'product_id', '')::uuid;
+    v_entered := v_group.product_discount_percent / 100;
+    v_full := discount_each(coalesce(v_list, v_price), v_entered);
+    v_each := least(v_price, v_full);
+    -- What's saved must describe what came off this line's price: at a typed
+    -- price, 10% of the catalog price isn't 10% of the line (0151).
+    if v_each <> discount_each(v_price, v_entered) then
+      v_entered := case when v_each > 1 then v_each when v_price > 0 then round(v_each / v_price, 4) end;
+    end if;
+  elsif nullif(p_line->>'string_job_id', '') is not null and v_group.stringing_labor_price is not null then
+    select labor_price into v_labor from string_jobs where id = nullif(p_line->>'string_job_id', '')::uuid;
+    v_full := greatest(0, coalesce(v_labor, 0) - v_group.stringing_labor_price);
+    v_each := least(v_price, v_full);
+    v_entered := case when v_each > 1 then v_each when v_price > 0 then round(v_each / v_price, 4) end;
+  else
+    v_each := 0;
+  end if;
+  if v_each <= 0 then
+    return null;
+  end if;
+  if coalesce(nullif(p_line->>'discount', '')::numeric, 0) <> 0 then
+    raise exception 'A line with a group price can''t take another line discount: take the group price off, or use a ticket discount';
+  end if;
+  return jsonb_build_object('group_id', v_group.id, 'each', v_each, 'full_each', v_full, 'entered', v_entered,
+                            'reason', 'Group: ' || v_group.name);
+end;
+$function$;
+
+create or replace function sale_totals(p_lines jsonb, p_ticket jsonb DEFAULT NULL::jsonb, p_tax_exempt boolean DEFAULT false)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_rate        numeric;
+  v_tax_string  boolean;
+  v_cap         numeric;
+  v_line        jsonb;
+  v_qty         integer;
+  v_price       numeric;
+  v_line_each   numeric;
+  v_ticket_each numeric;
+  v_unit        numeric;
+  v_line_total  numeric;
+  v_taxed       boolean;
+  v_list        numeric;
+  v_changed     boolean;
+  v_eligible    boolean;
+  v_base        numeric;
+  v_percent     numeric;
+  v_ticket      numeric := nullif(nullif(p_ticket->>'discount', '')::numeric, 0);
+  v_ticket_dollars boolean := false;
+  v_after_line  numeric := 0;
+  v_lines       jsonb := '[]'::jsonb;
+  v_subtotal    numeric := 0;
+  v_taxable     numeric := 0;
+  v_discounts   numeric := 0;
+  v_max_percent numeric := 0;
+  v_tax         numeric;
+  -- Group pricing (0138): the ticket's customer, as the caller passed it.
+  v_customer    uuid := nullif(p_ticket->>'customer_id', '')::uuid;
+  v_group       jsonb;
+  v_group_each  numeric;
+begin
+  select tax_rate, tax_stringing, staff_discount_cap into v_rate, v_tax_string, v_cap from settings where id = true;
+  -- A tax-exempt customer pays no tax on anything.
+  v_rate       := case when coalesce(p_tax_exempt, false) then 0 else coalesce(v_rate, 0) end;
+  v_tax_string := coalesce(v_tax_string, false);
+
+  -- What the eligible items cost after their line discounts: the base a
+  -- dollar ticket discount is spread over.
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb))
+  loop
+    v_group := group_line_price(v_line, v_customer);
+    if nullif(v_line->>'gift_card_id', '') is null then
+      v_price := (v_line->>'unit_price')::numeric;
+      v_after_line := v_after_line
+        + (v_line->>'qty')::integer * (v_price - coalesce((v_group->>'each')::numeric,
+                                                          discount_each(v_price, nullif(v_line->>'discount', '')::numeric)));
+    elsif coalesce(nullif(v_line->>'discount', '')::numeric, 0) <> 0 then
+      raise exception 'A gift card sale can''t be discounted';
+    end if;
+  end loop;
+
+  if v_ticket is not null and v_ticket > 1 then
+    if v_ticket <> round(v_ticket, 2) then
+      raise exception 'A dollar discount must be in whole cents';
+    end if;
+    if v_ticket > v_after_line then
+      raise exception 'A $% ticket discount is more than the $% of items it applies to',
+        to_char(v_ticket, 'FM999999990.00'), to_char(v_after_line, 'FM999999990.00');
+    end if;
+    v_ticket_dollars := true;
+  elsif v_ticket is not null and v_ticket < 0 then
+    raise exception 'A discount can''t be negative';
+  end if;
+
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb)) with ordinality order by ordinality
+  loop
+    v_qty      := (v_line->>'qty')::integer;
+    v_price    := (v_line->>'unit_price')::numeric;
+    v_eligible := nullif(v_line->>'gift_card_id', '') is null;
+    v_line_each   := 0;
+    v_ticket_each := 0;
+    v_group       := group_line_price(v_line, v_customer);
+    v_group_each  := coalesce((v_group->>'each')::numeric, 0);
+    if v_eligible then
+      v_line_each := coalesce((v_group->>'each')::numeric, discount_each(v_price, nullif(v_line->>'discount', '')::numeric));
+      v_ticket_each := case
+        when v_ticket is null then 0
+        -- Multiply before dividing, so an exact half cent rounds up as it should.
+        when v_ticket_dollars then round((v_price - v_line_each) * v_ticket / v_after_line, 2)
+        else discount_each(v_price - v_line_each, v_ticket)
+      end;
+    end if;
+    v_unit       := v_price - v_line_each - v_ticket_each;
+    v_line_total := v_qty * v_unit;
+    v_taxed := case
+      when nullif(v_line->>'product_id', '') is not null then true
+      when nullif(v_line->>'string_job_id', '') is not null then v_tax_string
+      else false
+    end;
+    v_list := case
+      when nullif(v_line->>'product_id', '') is not null then
+        (select sell_price from products where id = nullif(v_line->>'product_id', '')::uuid)
+      when nullif(v_line->>'string_job_id', '') is not null then
+        (select price from string_jobs where id = nullif(v_line->>'string_job_id', '')::uuid)
+    end;
+    v_changed := v_list is not null and v_price <> v_list;
+    v_base    := coalesce(v_list, v_price);
+    -- The staff limit counts what staff took off the catalog price: the
+    -- group's own discount is added back before measuring (0139), all of it,
+    -- even when the typed price is less than the group takes off (0151).
+    v_percent := case when v_base > 0
+                      then greatest(0, round((v_base - (v_unit + coalesce((v_group->>'full_each')::numeric, 0))) / v_base * 100, 2))
+                      else 0 end;
+    v_lines := v_lines || jsonb_build_array(jsonb_build_object(
+      'line_total',            v_line_total,
+      'taxable',               v_taxed,
+      'list_price',            v_list,
+      'price_changed',         v_changed,
+      'price_reason',          case when v_changed then nullif(trim(v_line->>'price_reason'), '') end,
+      'price_before_discount', v_price,
+      'line_discount_each',    v_line_each,
+      'ticket_discount_each',  v_ticket_each,
+      'unit_price',            v_unit,
+      'discount_reason',       case
+                                 when v_group is not null then v_group->>'reason'
+                                 when v_line_each > 0 then nullif(trim(v_line->>'discount_reason'), '')
+                               end,
+      'discount_percent',      v_percent,
+      'line_discount',         case when v_group is not null then (v_group->>'entered')::numeric
+                                    else nullif(nullif(v_line->>'discount', '')::numeric, 0) end,
+      'customer_group_id',     v_group->>'group_id',
+      'group_discount_each',   v_group_each));
+    v_subtotal    := v_subtotal + v_line_total;
+    v_discounts   := v_discounts + v_qty * (v_line_each + v_ticket_each);
+    v_max_percent := greatest(v_max_percent, v_percent);
+    if v_taxed then v_taxable := v_taxable + v_line_total; end if;
+  end loop;
+
+  v_tax := round(v_taxable * v_rate / 100.0, 2);
+  return jsonb_build_object(
+    'lines',                  v_lines,
+    'subtotal',               v_subtotal,
+    'taxable',                v_taxable,
+    'tax_rate',               v_rate,
+    'tax',                    v_tax,
+    'total',                  v_subtotal + v_tax,
+    'discount_total',         v_discounts,
+    'ticket_discount_reason', case when v_ticket is not null then nullif(trim(p_ticket->>'discount_reason'), '') end,
+    'max_discount_percent',   v_max_percent,
+    'staff_discount_cap',     coalesce(v_cap, 100),
+    'tax_exempt',             coalesce(p_tax_exempt, false)
+  );
+end;
+$function$;
+
 commit;
