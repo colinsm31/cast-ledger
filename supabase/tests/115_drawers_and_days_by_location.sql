@@ -35,6 +35,8 @@ select lives_ok($$ select tests.sell('credit') $$, 'Main sells by card');
 select is(report_day(tests.today(), '00000000-0000-0000-0000-0000000000f2') #>> '{payments,0,label}', 'Cash', 'Eastside took cash');
 select is(report_day(tests.today(), tests.main_store()) #>> '{payments,0,label}', 'Card', 'Main took a card');
 select is(report_day(tests.today(), tests.main_store()) -> 'drawers', '[]'::jsonb, 'Main had no drawer open');
+-- Every store together is an admin's view (0157).
+select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
 select is((report_day(tests.today()) #>> '{sales,count}')::int, 2, 'together, two sales');
 select is((report_day(tests.today()) #>> '{net,total}')::numeric,
           (report_day(tests.today(), tests.main_store()) #>> '{net,total}')::numeric
@@ -43,6 +45,7 @@ select is((report_day(tests.today()) #>> '{net,total}')::numeric,
 select is(report_day(tests.today()) #>> '{drawers,0,store}', 'Eastside', 'together, each drawer names its store');
 select ok(not (report_day(tests.today(), '00000000-0000-0000-0000-0000000000f2') -> 'drawers' -> 0 ? 'store'),
           'one store''s report doesn''t need to');
+select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');
 
 -- Each store closes its own day -----------------------------------------------------------------------------
 select tests.at_store(tests.main_store());

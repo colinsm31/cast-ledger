@@ -2,7 +2,7 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(17);
+select plan(18);
 
 -- Every one of these takes the register's store by default.
 select is(
@@ -18,6 +18,20 @@ select is(
   'the records that belong to a store');
 select is((select count(*)::int from drawers where location_id <> tests.main_store()), 0,
           'what was there before is in the first store');
+-- Each column was added with the first store as a fixed default, so every row
+-- already there reads as that store without being rewritten: no update, no
+-- trigger, no changed updated_at (6D review). Postgres keeps that value for
+-- rows older than the column, and nothing since has rewritten these tables.
+select is(
+  (select array_agg(c.relname::text order by c.relname)
+     from pg_attribute a
+     join pg_class c on c.oid = a.attrelid
+    where c.relnamespace = 'public'::regnamespace and a.attname = 'location_id' and a.attnotnull
+      and a.atthasmissing and a.attmissingval::text = '{' || tests.main_store() || '}'),
+  array['day_closes', 'demo_loans', 'drawers', 'gift_card_txns', 'held_tickets', 'import_batches', 'inventory_txns',
+        'po_receipts', 'product_units', 'purchase_orders', 'refunds', 'sales', 'stock_counts', 'store_credit_txns',
+        'string_jobs'],
+  'rows from before the stores read as the first store, unchanged');
 
 -- With one store, by store is the same as together --------------------------------------------
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a1');
