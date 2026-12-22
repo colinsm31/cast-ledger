@@ -23,6 +23,8 @@ select is(
     'cancel_import',
     -- writes: calls require_staff(), then admins only (0132)
     'cancel_stock_count',
+    -- writes: call require_staff() (0159)
+    'cancel_stock_transfer',
     'cancel_string_job', 'change_paid_string_job',
     -- writes: call require_staff() (0071)
     'check_in_demo', 'check_out_demo',
@@ -68,6 +70,8 @@ select is(
     'resend_notification',
     -- writes: calls require_staff(), then admins only (0120)
     'save_purchase_order',
+    -- writes: call require_staff() (0159)
+    'save_stock_transfer', 'send_stock_transfer',
     -- writes: calls require_staff() (0076)
     'set_customer_active',
     -- writes: call require_staff() (0071, 0076, 0068, 0067)
