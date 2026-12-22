@@ -29,7 +29,7 @@ select is(render_template(null, null), '', 'an empty template');
 select is(job_ready_values('00000000-0000-0000-0000-000000000f05'),
           jsonb_build_object('first_name', 'Sam', 'last_name', 'Ready',
                              'job_number', 'J' || (select job_number from string_jobs where id = '00000000-0000-0000-0000-000000000f05'),
-                             'racquet', 'Wilson Blade 98', 'shop_name', 'Ace Racquets', 'status_link', ''),
+                             'racquet', 'Wilson Blade 98', 'shop_name', 'Ace Racquets', 'store', 'Main store', 'status_link', ''),
           'a job''s values');
 select throws_like($$ update settings set ready_sms_body = repeat('x', 321) where id $$,
                    '%ck_settings_ready_templates%', 'a text template is at most 320 characters');

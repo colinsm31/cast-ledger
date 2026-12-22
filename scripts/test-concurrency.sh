@@ -55,6 +55,7 @@ RACKET_5=$(new_id); RACKET_6=$(new_id); JOB_5=$(new_id); JOB_6=$(new_id); STRING
 RACKET_7=$(new_id); JOB_7=$(new_id); CUSTOMER_2=$(new_id); CUSTOMER_3=$(new_id); RACKET_8=$(new_id)
 CUSTOMER_4=$(new_id); RACKET_9=$(new_id)
 ADJUST_PRODUCT=$(new_id); UNIT_PRODUCT=$(new_id); RACQUET_CATEGORY=$(new_id); APPROVAL=$(new_id); HELD=$(new_id)
+EASTSIDE=$(new_id); TWO_STORES=$(new_id); RACKET_10=$(new_id); JOB_10=$(new_id)
 DRAWER=$(new_id); VENDOR=$(new_id); COUNT_PRODUCT=$(new_id)
 RUN_TAG="concurrency-$(date +%s)"
 # "false" if the setting is somehow missing, so cleanup can always restore it.
@@ -98,7 +99,7 @@ cleanup() {
     update stock_count_lines set inventory_txn_id = null
      where stock_count_id in (select id from stock_counts where note = '${RUN_TAG}');
     delete from inventory_txns  where product_id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
-                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}');
+                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}', '${TWO_STORES}');
     delete from stock_counts    where note = '${RUN_TAG}';
     delete from inventory_txns  where product_id in (select id from products where name = '${RUN_TAG}-import');
     delete from products        where name = '${RUN_TAG}-import';
@@ -110,20 +111,22 @@ cleanup() {
     delete from product_units   where product_id = '${UNIT_PRODUCT}';
     delete from string_jobs     where id in ('${JOB}', '${JOB_2}')
                                    or customer_racket_id in ('${RACKET_3}', '${RACKET_4}', '${RACKET_5}', '${RACKET_6}',
-                                                             '${RACKET_7}', '${RACKET_8}', '${RACKET_9}');
+                                                             '${RACKET_7}', '${RACKET_8}', '${RACKET_9}', '${RACKET_10}');
     delete from sales           where id in (select id from run_sales);
     delete from day_closes      where closed_by is null and business_day = '${RACE_DAY:-1900-01-01}';
     delete from drawer_movements where drawer_session_id in (select id from drawer_sessions where drawer_id = '${DRAWER}');
     delete from drawer_sessions where drawer_id = '${DRAWER}';
     delete from drawers         where id = '${DRAWER}';
     delete from customer_rackets where id in ('${RACKET}', '${RACKET_2}', '${RACKET_3}', '${RACKET_4}',
-                                             '${RACKET_5}', '${RACKET_6}', '${RACKET_7}', '${RACKET_8}', '${RACKET_9}');
+                                             '${RACKET_5}', '${RACKET_6}', '${RACKET_7}', '${RACKET_8}', '${RACKET_9}', '${RACKET_10}');
     delete from gift_cards      where id = '${GIFT_CARD}';
     delete from customers       where id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from products        where id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
                                              '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${UNIT_PRODUCT}',
-                                             '${COUNT_PRODUCT}');
+                                             '${COUNT_PRODUCT}', '${TWO_STORES}');
     delete from categories      where id in ('${CATEGORY}', '${RACQUET_CATEGORY}');
+    delete from day_closes      where location_id = '${EASTSIDE}';
+    delete from locations       where id = '${EASTSIDE}';
     delete from profiles        where id = '${STAFF}';
     delete from auth.users      where id = '${STAFF}';
 SQL
@@ -778,6 +781,53 @@ if grep -qi "deadlock" "$RACE_DIR/register" "$RACE_DIR/import" || [[ "$prices" !
 else
   echo "ok     - an import and a register changing the same two products (they queue; prices ${prices})"
 fi
+
+# 37–39 use a second store, taken away again at the end (0152–0156).
+MAIN=$(psql_run -c "select current_location_id()")
+psql_run -c "insert into locations (id, name) values ('${EASTSIDE}', '${RUN_TAG}')" >/dev/null
+AT_MAIN="select set_config('request.headers', '{\"x-acestock-location\":\"${MAIN}\"}', true)"
+AT_EASTSIDE="select set_config('request.headers', '{\"x-acestock-location\":\"${EASTSIDE}\"}', true)"
+psql_run <<SQL >/dev/null
+  update settings set block_oversell = true, cash_needs_drawer = false, time_zone = coalesce(time_zone, 'UTC') where id;
+  insert into products (id, category_id, name, sell_price) values ('${TWO_STORES}', '${CATEGORY}', 'Two stores', 20);
+  insert into inventory_txns (txn_type, product_id, qty, location_id) values
+    ('receive', '${TWO_STORES}', 1, '${MAIN}'), ('receive', '${TWO_STORES}', 1, '${EASTSIDE}'),
+    ('receive', '${STRING_A}', 1, '${EASTSIDE}');
+  insert into customer_rackets (id, customer_id, model) values ('${RACKET_10}', '${CUSTOMER}', 'Tenth frame');
+  insert into string_jobs (id, customer_racket_id, main_product_id, cross_product_id, main_tension, cross_tension, price, strung_by, location_id)
+  values ('${JOB_10}', '${RACKET_10}', '${STRING_A}', '${STRING_A}', 52, 52, 20, 'Concurrency', '${MAIN}');
+SQL
+check_both() {
+  local name="$1" successes="$2" detail="$3" expected="$4"
+  if [[ "$successes" == "2" && "$detail" == "$expected" ]]; then
+    echo "ok     - ${name} (${detail})"
+  else
+    echo "FAILED - ${name}: ${successes} of 2 worked (${detail}; expected ${expected})"
+    failures=$((failures + 1))
+  fi
+}
+
+# 37. The last one at each store sold at the same moment (0154): each store
+#     sells its own, so both sales go through.
+SELL_LAST="select record_sale('[{\"product_id\":\"${TWO_STORES}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+  '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')"
+n=$(race "${AT_MAIN}; ${SELL_LAST}" "${AT_EASTSIDE}; ${SELL_LAST}")
+check_both "the last one at each of two stores sold at once" "$n" "$(psql_run -c "select string_agg(trim_scale(on_hand)::text, ', ')
+  from location_stock where product_id = '${TWO_STORES}' and location_id in ('${MAIN}', '${EASTSIDE}')")" "0, 0"
+
+# 38. A job completed while it's being moved to another store (0155): completing
+#     waits, then uses the new store's string.
+n=$(race "select move_string_job('${JOB_10}', '${EASTSIDE}')" "select advance_string_job('${JOB_10}', 'complete')")
+check_both "a job completed while it moves to another store" "$n" "$(psql_run -c "select 'Eastside has ' || trim_scale(on_hand)
+  from location_stock where product_id = '${STRING_A}' and location_id = '${EASTSIDE}'")" "Eastside has 0"
+
+# 39. One store's day closed while the other rings a sale (0156): the sale waits
+#     for the close, then goes through.
+n=$(race "${AT_EASTSIDE}; select close_day(shop_day(now()))" \
+         "${AT_MAIN}; select record_sale('[{\"product_id\":\"${PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+  '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')")
+check_both "one store's day closed while another sells" "$n" "$(psql_run -c "select count(*) || ' close' from day_closes
+  where location_id = '${EASTSIDE}' and reopened_at is null")" "1 close"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then

@@ -69,6 +69,33 @@ begin
 end;
 $$;
 
+-- Act from a register in a store (the x-acestock-location header, 0152), and
+-- optionally at one of its drawers; null sends no header.
+create or replace function tests.at_store(p_location uuid, p_drawer uuid default null)
+returns void
+language sql
+as $$
+  select set_config('request.headers',
+                    jsonb_strip_nulls(jsonb_build_object('x-acestock-location', p_location,
+                                                         'x-acestock-drawer', p_drawer))::text, true);
+$$;
+
+-- The store every shop starts with.
+create or replace function tests.main_store()
+returns uuid
+language sql
+as $$
+  select id from public.locations where name = 'Main store';
+$$;
+
+-- A second store, Eastside (...0000f2). Call as the test superuser.
+create or replace function tests.add_eastside()
+returns uuid
+language sql
+as $$
+  insert into public.locations (id, name) values ('00000000-0000-0000-0000-0000000000f2', 'Eastside') returning id;
+$$;
+
 grant usage on schema tests to authenticated, anon;
 grant execute on all functions in schema tests to authenticated, anon;
 
