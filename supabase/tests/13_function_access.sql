@@ -35,6 +35,8 @@ select is(
     -- writes: calls require_staff() (0131)
     'count_stock_scan',
     'ensure_gift_card',
+    -- writes: calls require_staff(), then admins only (0160)
+    'finish_stock_transfer',
     -- answer only about the caller
     'is_admin', 'is_staff',
     -- writes: calls require_staff() (0155)
@@ -57,7 +59,10 @@ select is(
     'quote_sale',
     -- writes: calls require_staff() (0121)
     'receive_purchase_order',
-    'receive_stock', 'receive_units',
+    'receive_stock',
+    -- writes: calls require_staff() (0160)
+    'receive_stock_transfer',
+    'receive_units',
     -- writes: calls require_staff() (0110)
     'record_drawer_movement',
     -- writes: calls require_staff() (0077)

@@ -37,7 +37,8 @@
 # selling (which must queue, not deadlock). With a second store: the last one
 # at each store sold at once, a job completed while it moves, a day closed while
 # the other store sells, the last one sold while a transfer sends it, one frame
-# on two transfers, and two stores sending each other the same products.
+# on two transfers, two stores sending each other the same products, one
+# transfer received twice, and one received while an admin settles it.
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -53,7 +54,7 @@ psql_run() { psql "$DB_URL" -v ON_ERROR_STOP=1 -qAt "$@"; }
 new_id() { psql_run -c "select gen_random_uuid()"; }
 CATEGORY=$(new_id); PRODUCT=$(new_id); LAST_UNIT_PRODUCT=$(new_id); CUSTOMER=$(new_id)
 GIFT_CARD=$(new_id); RACKET=$(new_id); JOB=$(new_id); RACKET_2=$(new_id); JOB_2=$(new_id)
-RACKET_3=$(new_id); RACKET_4=$(new_id); LAST_STRING=$(new_id); STAFF=$(new_id)
+RACKET_3=$(new_id); RACKET_4=$(new_id); LAST_STRING=$(new_id); STAFF=$(new_id); ADMIN_ID=$(new_id)
 RACKET_5=$(new_id); RACKET_6=$(new_id); JOB_5=$(new_id); JOB_6=$(new_id); STRING_A=$(new_id); STRING_B=$(new_id)
 RACKET_7=$(new_id); JOB_7=$(new_id); CUSTOMER_2=$(new_id); CUSTOMER_3=$(new_id); RACKET_8=$(new_id)
 CUSTOMER_4=$(new_id); RACKET_9=$(new_id)
@@ -135,8 +136,8 @@ cleanup() {
     delete from categories      where id in ('${CATEGORY}', '${RACQUET_CATEGORY}');
     delete from day_closes      where location_id = '${EASTSIDE}';
     delete from locations       where id = '${EASTSIDE}';
-    delete from profiles        where id = '${STAFF}';
-    delete from auth.users      where id = '${STAFF}';
+    delete from profiles        where id in ('${STAFF}', '${ADMIN_ID}');
+    delete from auth.users      where id in ('${STAFF}', '${ADMIN_ID}');
 SQL
   rm -rf "$RACE_DIR"
 }
@@ -182,6 +183,9 @@ psql_run <<SQL >/dev/null
   insert into auth.users (id, email, aud, role)
   values ('${STAFF}', '${RUN_TAG}@concurrency.test', 'authenticated', 'authenticated');
   update profiles set role = 'staff' where id = '${STAFF}';
+  insert into auth.users (id, email, aud, role)
+  values ('${ADMIN_ID}', '${RUN_TAG}-admin@concurrency.test', 'authenticated', 'authenticated');
+  update profiles set role = 'admin' where id = '${ADMIN_ID}';
   -- Two paid jobs on 20-dollar strings, for the string-change races.
   insert into products (id, category_id, brand, name, sell_price, attributes)
   select v.id, c.id, 'Concurrency', v.name, v.price, '{"color":"Black","gauge":"17"}'
@@ -889,6 +893,28 @@ n=$(race "${AS_STAFF}; ${AT_MAIN}; select send_stock_transfer('${TO_EAST}')" \
          "${AS_STAFF}; ${AT_EASTSIDE}; select send_stock_transfer('${TO_MAIN}')")
 check_both "two stores send each other the same products at once" "$n" "$(psql_run -c "select count(*) || ' sent'
   from stock_transfers where id in ('${TO_EAST}', '${TO_MAIN}') and status = 'sent'")" "2 sent"
+
+# 43–44: receiving (0160). AS_ADMIN signs in as an admin.
+AS_ADMIN="select set_config('request.jwt.claim.sub', '${ADMIN_ID}', true),
+  set_config('request.jwt.claims', '{\"sub\":\"${ADMIN_ID}\",\"role\":\"authenticated\"}', true);
+  set local role authenticated"
+RECEIVE=$(draft "${AT_MAIN}" "${EASTSIDE}" "[{\"product_id\":\"${TRANSFER_A}\",\"qty\":2}]" "[]")
+psql_run -c "begin; ${AS_STAFF}; ${AT_MAIN}" -c "select send_stock_transfer('${RECEIVE}')" -c "commit" >/dev/null
+
+# 43. The same box checked in at two registers at once: it's received once.
+n=$(race "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${RECEIVE}', '[{\"product_id\":\"${TRANSFER_A}\",\"qty\":2}]', '[]')" \
+         "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${RECEIVE}', '[{\"product_id\":\"${TRANSFER_A}\",\"qty\":2}]', '[]')")
+check "the same transfer received at two registers at once" "$n" "$(psql_run -c "select 'Eastside got '
+  || trim_scale(sum(qty)) from inventory_txns where stock_transfer_id = '${RECEIVE}' and qty > 0")"
+
+# 44. A transfer received while an admin finishes it as lost: one wins, and
+#     every unit is counted once.
+SETTLE=$(draft "${AT_MAIN}" "${EASTSIDE}" "[{\"product_id\":\"${TRANSFER_B}\",\"qty\":2}]" "[]")
+psql_run -c "begin; ${AS_STAFF}; ${AT_MAIN}" -c "select send_stock_transfer('${SETTLE}')" -c "commit" >/dev/null
+n=$(race "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${SETTLE}', '[{\"product_id\":\"${TRANSFER_B}\",\"qty\":2}]', '[]')" \
+         "${AS_ADMIN}; ${AT_MAIN}; select finish_stock_transfer('${SETTLE}', '[]', '[]')")
+check "a transfer received while it's finished as lost" "$n" "$(psql_run -c "select 'received '
+  || trim_scale(qty_received) || ', lost ' || trim_scale(qty_lost) from stock_transfer_lines where stock_transfer_id = '${SETTLE}'")"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
