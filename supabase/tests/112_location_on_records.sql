@@ -22,6 +22,10 @@ select is((select count(*)::int from drawers where location_id <> tests.main_sto
 -- already there reads as that store without being rewritten: no update, no
 -- trigger, no changed updated_at (6D review). Postgres keeps that value for
 -- rows older than the column, and nothing since has rewritten these tables.
+-- This reads a Postgres internal: a later migration that rewrites one of these
+-- tables (a column type change, VACUUM FULL, CLUSTER) clears the saved value and
+-- fails this test without anything being wrong. Then drop that table from the
+-- list, or this test, once the rewrite is checked another way.
 select is(
   (select array_agg(c.relname::text order by c.relname)
      from pg_attribute a
