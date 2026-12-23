@@ -81,6 +81,8 @@ select is(
     'set_customer_active',
     -- writes: call require_staff() (0071, 0076, 0068, 0067)
     'set_demo_due', 'set_gift_card_active',
+    -- writes: calls require_staff(), then admins only (0161)
+    'set_location_reorder_point',
     -- writes: calls require_staff(), then admins only (0120)
     'set_purchase_order_status',
     -- writes: call require_staff() (0131)
