@@ -136,7 +136,7 @@ cleanup() {
                                              '${COUNT_PRODUCT}', '${TWO_STORES}', '${TRANSFER_ITEM}', '${TRANSFER_A}', '${TRANSFER_B}');
     delete from categories      where id in ('${CATEGORY}', '${RACQUET_CATEGORY}');
     delete from day_closes      where location_id = '${EASTSIDE}';
-    delete from locations       where id = '${EASTSIDE}';
+    delete from locations       where id = '${EASTSIDE}' or name like '${RUN_TAG} %';
     delete from profiles        where id in ('${STAFF}', '${ADMIN_ID}');
     delete from auth.users      where id in ('${STAFF}', '${ADMIN_ID}');
 SQL
@@ -964,6 +964,38 @@ check_both "a transfer received while its store's count is posted" "$n" "$(psql_
   || status || case when location_id = '${EASTSIDE}' then ' at Eastside' else ' at Main' end
   from product_units where barcode = '${RUN_TAG}-Z'")" "Z in_stock at Eastside"
 fi
+
+# 47–48: closing a store (0165) while stock comes into it. Each race has its
+#     own new, empty store; whichever goes first, the store never ends up
+#     closed with stock in it.
+new_store() {
+  psql_run -c "begin; ${AS_ADMIN}" -c "insert into locations (name) values ('${RUN_TAG} $1') returning id" -c "commit" \
+    | grep -E '^[0-9a-f-]{36}$'
+}
+store_state() {
+  psql_run -c "select case when is_active then 'open' else 'closed' end || ' with '
+    || coalesce((select trim_scale(sum(qty)) from inventory_txns where location_id = '$1'), 0) || ' in stock'
+    from locations where id = '$1'"
+}
+
+# 47. Stock is received at a store while an admin closes it: the close waits,
+#     sees the stock and is refused.
+CLOSING=$(new_store "closing 1")
+AT_CLOSING="select set_config('request.headers', '{\"x-acestock-location\":\"${CLOSING}\"}', true)"
+n=$(race "${AS_STAFF}; ${AT_CLOSING}; select receive_stock('${ADJUST_PRODUCT}', 1, null, null, '${RUN_TAG}')" \
+         "${AS_ADMIN}; ${AT_MAIN}; select set_location_active('${CLOSING}', false)")
+check "a store closed while stock comes in" "$n" "$(store_state "${CLOSING}")"
+# Empty it and close it, so later runs see only Main and Eastside.
+psql_run -c "begin; ${AS_ADMIN}; ${AT_CLOSING}" -c "select adjust_stock('${ADJUST_PRODUCT}', -1, 'count')" \
+         -c "select set_location_active('${CLOSING}', false)" -c "commit" >/dev/null
+
+# 48. An admin closes a store while stock is received there: the receipt waits,
+#     finds the store closed and is refused.
+CLOSING=$(new_store "closing 2")
+AT_CLOSING="select set_config('request.headers', '{\"x-acestock-location\":\"${CLOSING}\"}', true)"
+n=$(race "${AS_ADMIN}; ${AT_MAIN}; select set_location_active('${CLOSING}', false)" \
+         "${AS_STAFF}; ${AT_CLOSING}; select receive_stock('${ADJUST_PRODUCT}', 1, null, null, '${RUN_TAG}')")
+check "stock comes in while its store closes" "$n" "$(store_state "${CLOSING}")"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
