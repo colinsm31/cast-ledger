@@ -118,8 +118,8 @@ select is(
   (select array_agg(proname::text order by proname) from pg_proc
     where pronamespace = 'public'::regnamespace and prosrc ~ 'sum\((t\.)?qty\)' and prosrc ~ 'inventory_txns'
       and prosrc !~ 'location_id'),
-  -- report_reorder_suggestions counts per store since 0161.
-  array['stock_on_hand_at'],
+  -- report_reorder_suggestions counts per store since 0161, stock_on_hand_at since 0162.
+  null::text[],
   'functions still adding up the whole shop''s stock');
 
 select * from finish();

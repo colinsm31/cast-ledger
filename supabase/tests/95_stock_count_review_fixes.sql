@@ -66,7 +66,7 @@ select results_eq(
   $$ select barcode from stock_count_frames where stock_count_id = (select id from sc) order by barcode $$,
   $$ values ('F-1'::text), ('F-5'), ('F-6') $$,
   'staff see only the frames they''ve seen');
-select is(has_function_privilege('authenticated', 'stock_on_hand_at(uuid, timestamptz)', 'execute'), false,
+select is(has_function_privilege('authenticated', 'stock_on_hand_at(uuid, timestamptz, uuid)', 'execute'), false,
           'and can''t work out what was on hand directly');
 
 -- What posting will do ------------------------------------------------------------------
@@ -100,7 +100,7 @@ select throws_ok($$ select post_stock_count((select id from sc), null, '{"not-a-
 select is(
   post_stock_count((select id from sc), array['00000000-0000-0000-0000-0000000009f3'::uuid, null],
                    '{"00000000-0000-0000-0000-0000000000B2": "Shelf check"}'),
-  '{"adjusted": 2, "units_up": 1, "units_down": -2, "frames_retired": 2, "frames_back": 1}'::jsonb,
+  '{"adjusted": 2, "units_up": 1, "units_down": -2, "frames_retired": 2, "frames_back": 1, "frames_moved": 0}'::jsonb,
   'posts with a racquet counted as 0, a null in the list ignored and a reason key in capitals; offsetting frames still count as adjusted');
 select results_eq(
   $$ select barcode, status from product_units where barcode ~ '^[FGH]-' order by barcode $$,

@@ -38,7 +38,8 @@
 # at each store sold at once, a job completed while it moves, a day closed while
 # the other store sells, the last one sold while a transfer sends it, one frame
 # on two transfers, two stores sending each other the same products, one
-# transfer received twice, and one received while an admin settles it.
+# transfer received twice, one received while an admin settles it, two
+# stores' counts posted at once, and a transfer received during a count's post.
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -915,6 +916,54 @@ n=$(race "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${SETTLE}'
          "${AS_ADMIN}; ${AT_MAIN}; select finish_stock_transfer('${SETTLE}', '[]', '[]')")
 check "a transfer received while it's finished as lost" "$n" "$(psql_run -c "select 'received '
   || trim_scale(qty_received) || ', lost ' || trim_scale(qty_lost) from stock_transfer_lines where stock_transfer_id = '${SETTLE}'")"
+
+# 45–46: counting each store (0162). They need no open count at either store.
+OPEN_COUNT=$(psql_run -c "select coalesce((select string_agg('SC-' || number, ', ') from stock_counts
+  where status = 'open' and location_id in ('${MAIN}', '${EASTSIDE}')), '')")
+if [[ -n "$OPEN_COUNT" ]]; then
+  echo "skip   - per-store count races: ${OPEN_COUNT} is open on this database"
+else
+psql_run <<SQL >/dev/null
+  insert into product_units (product_id, barcode, status, location_id) values
+    ('${UNIT_PRODUCT}', '${RUN_TAG}-X', 'in_stock', '${EASTSIDE}'),
+    ('${UNIT_PRODUCT}', '${RUN_TAG}-Y', 'in_stock', '${EASTSIDE}');
+SQL
+# A count of the racquet category at a store, with the given frames seen; prints its id.
+frame_count() {
+  local count
+  count=$(psql_run -c "begin; ${AS_STAFF}; $1" \
+                   -c "select start_stock_count(array['${RACQUET_CATEGORY}'::uuid], null, '${RUN_TAG}')" -c "commit" | tail -1)
+  psql_run -c "begin; ${AS_STAFF}; $1" -c "select count_stock_scan('${count}', '${RUN_TAG}-' || f) from unnest(string_to_array('$2', ',')) f" \
+           -c "commit" >/dev/null
+  echo "$count"
+}
+
+# 45. Main and Eastside post their counts at once. Frame X is recorded at
+#     Eastside, but it's at Main: Eastside's count misses it and Main's finds
+#     it. Posts take turns, so X ends up in stock at Main whichever goes first.
+EAST_COUNT=$(frame_count "${AT_EASTSIDE}" "Y")
+MAIN_COUNT=$(frame_count "${AT_MAIN}" "X")
+n=$(race "${AS_ADMIN}; ${AT_EASTSIDE}; select post_stock_count('${EAST_COUNT}', null, null)" \
+         "${AS_ADMIN}; ${AT_MAIN}; select post_stock_count('${MAIN_COUNT}', null, null)")
+check_both "two stores post counts at once, one missing a frame the other found" "$n" "$(psql_run -c "select 'X '
+  || status || case when location_id = '${MAIN}' then ' at Main' else ' at Eastside' end
+  from product_units where barcode = '${RUN_TAG}-X'")" "X in_stock at Main"
+
+# 46. A transfer received at Eastside while Eastside's count is posted. Frame Z
+#     comes in after the count began, so it's "new" to the count (or not yet
+#     there): the post leaves it in stock either way.
+psql_run -c "insert into product_units (product_id, barcode, status, location_id)
+  values ('${UNIT_PRODUCT}', '${RUN_TAG}-Z', 'in_stock', '${MAIN}')" >/dev/null
+ARRIVING=$(draft "${AT_MAIN}" "${EASTSIDE}" "[]" "[\"$(psql_run -c "select id from product_units where barcode = '${RUN_TAG}-Z'")\"]")
+psql_run -c "begin; ${AS_STAFF}; ${AT_MAIN}" -c "select send_stock_transfer('${ARRIVING}')" -c "commit" >/dev/null
+EAST_COUNT=$(frame_count "${AT_EASTSIDE}" "Y")
+n=$(race "${AS_ADMIN}; ${AT_EASTSIDE}; select post_stock_count('${EAST_COUNT}', null, null)" \
+         "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${ARRIVING}', '[]',
+  (select jsonb_agg(product_unit_id) from stock_transfer_units where stock_transfer_id = '${ARRIVING}'))")
+check_both "a transfer received while its store's count is posted" "$n" "$(psql_run -c "select 'Z '
+  || status || case when location_id = '${EASTSIDE}' then ' at Eastside' else ' at Main' end
+  from product_units where barcode = '${RUN_TAG}-Z'")" "Z in_stock at Eastside"
+fi
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
