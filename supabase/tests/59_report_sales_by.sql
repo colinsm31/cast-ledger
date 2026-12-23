@@ -23,7 +23,7 @@ select throws_ok(
   '22023', 'A report needs a start before its end', 'and have an end');
 select throws_ok(
   $$ select * from report_sales_by('2026-11-01Z', '2026-12-01Z', 'colour') $$,
-  '22023', 'A sales report is by category, brand, product or staff, not colour', 'an unknown grouping is refused');
+  '22023', 'A sales report is by category, brand, product, staff or store, not colour', 'an unknown grouping is refused');
 
 -- ---------------------------------------------------------------------------
 -- By category: the string's category nets one string after the return; the
