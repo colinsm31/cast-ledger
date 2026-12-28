@@ -20,10 +20,12 @@ select is(current_location_id(), tests.main_store(), 'no headers at all is fine'
 -- Who can read and write ------------------------------------------------------------------
 select is((select count(*)::int from locations), 1, 'staff see the stores');
 select throws_ok($$ insert into locations (name) values ('Sneaky') $$, '42501', null, 'staff can''t add a store');
-select throws_ok($$ update locations set name = 'Mine' $$, '42501', null, 'staff can''t rename one');
+update locations set name = 'Mine';
+select is((select name from locations), 'Main store', 'staff can''t rename one (0165: admins can)');
 select tests.clear_authentication();
 select tests.authenticate_as('00000000-0000-0000-0000-0000000000a2');
-select throws_ok($$ insert into locations (name) values ('Too soon') $$, '42501', null, 'nor can an admin add one yet');
+select throws_ok($$ insert into locations (name, is_active) values ('Closed', false) $$, '42501', null,
+                 'an admin adds a store open, not closed (0165)');
 select tests.clear_authentication();
 select tests.act_as_anon();
 select throws_ok($$ select * from locations $$, '42501', null, 'signed-out visitors see none');

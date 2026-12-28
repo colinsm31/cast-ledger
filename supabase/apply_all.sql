@@ -39968,4 +39968,2366 @@ $function$;
 revoke all on function report_day(date, uuid) from public, anon;
 grant execute on function report_day(date, uuid) to authenticated;
 
+-- >>> supabase/migrations/0159_stock_transfers.sql
+-- =============================================================================
+-- 0159_stock_transfers.sql — sending stock to another store (AceStock, Phase 6D)
+--
+--   1. stock_transfers (TR-1001 up), stock_transfer_lines (counted items) and
+--      stock_transfer_units (racquet frames). A transfer is a draft, then sent,
+--      then received (0160), or cancelled while still a draft.
+--   2. Frames gain the status in_transit: on the way, in neither store's stock.
+--      Selling, lending, retiring and counting already need another status.
+--   3. stock_transfer_id on inventory_txns and unit_status_changes, like
+--      stock_count_id, so each movement points at its transfer.
+--   4. save_stock_transfer, send_stock_transfer and cancel_stock_transfer.
+--      Sending takes the items out of the sending store: a "transfer" −qty
+--      for counted items, in_transit for frames. Lock order is transfer →
+--      products by id → frames by id, as in a sale, so two stores sending each
+--      other the same products never deadlock.
+--   5. Frame history says where a frame went: a move between stores records
+--      "Moved from Main store to Eastside" (6D review: it read in_stock →
+--      in_stock), and a transfer names itself.
+--
+-- Nothing shows while there is one store: a transfer needs a store to send to.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Transfers ---------------------------------------------------------------------
+create sequence if not exists stock_transfer_number_seq start with 1001;
+
+create table if not exists stock_transfers (
+  id                uuid primary key default gen_random_uuid(),
+  number            integer not null unique default nextval('stock_transfer_number_seq'),
+  from_location_id  uuid not null default current_location_id() references locations (id),
+  to_location_id    uuid not null references locations (id),
+  status            text not null default 'draft' check (status in ('draft', 'sent', 'received', 'cancelled')),
+  note              text check (char_length(note) <= 1000),
+  created_by        uuid default auth.uid() references profiles (id),
+  created_at        timestamptz not null default now(),
+  updated_at        timestamptz not null default now(),
+  sent_at           timestamptz,
+  sent_by           uuid references profiles (id),
+  received_at       timestamptz,
+  received_by       uuid references profiles (id),
+  cancelled_at      timestamptz,
+  cancelled_by      uuid references profiles (id),
+  constraint ck_stock_transfers_stores check (from_location_id <> to_location_id),
+  constraint ck_stock_transfers_sent check ((status in ('sent', 'received')) = (sent_at is not null)),
+  constraint ck_stock_transfers_received check ((status = 'received') = (received_at is not null)),
+  constraint ck_stock_transfers_cancelled check ((status = 'cancelled') = (cancelled_at is not null))
+);
+alter sequence stock_transfer_number_seq owned by stock_transfers.number;
+comment on table stock_transfers is 'Stock sent from one store to another, numbered TR-<number> (0159)';
+create index if not exists idx_stock_transfers_from on stock_transfers (from_location_id, status);
+create index if not exists idx_stock_transfers_to on stock_transfers (to_location_id, status);
+
+drop trigger if exists trg_stock_transfers_updated_at on stock_transfers;
+create trigger trg_stock_transfers_updated_at before update on stock_transfers
+  for each row execute function set_updated_at();
+
+alter table stock_transfers enable row level security;
+drop policy if exists stock_transfers_staff_select on stock_transfers;
+create policy stock_transfers_staff_select on stock_transfers for select to authenticated using (is_staff());
+revoke all on stock_transfers from anon, authenticated;
+grant select on stock_transfers to authenticated;
+revoke all on sequence stock_transfer_number_seq from anon, authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on stock_transfers;
+create trigger trg_enforce_staff_writer before insert or update or delete on stock_transfers
+  for each statement execute function enforce_staff_writer();
+
+-- Counted items: how many were sent, and what became of them (0160).
+create table if not exists stock_transfer_lines (
+  id                 uuid primary key default gen_random_uuid(),
+  stock_transfer_id  uuid not null references stock_transfers (id) on delete cascade,
+  product_id         uuid not null references products (id),
+  qty_sent           numeric(14, 3) not null check (qty_sent > 0 and qty_sent <= 99999),
+  qty_received       numeric(14, 3) not null default 0 check (qty_received >= 0),
+  qty_returned       numeric(14, 3) not null default 0 check (qty_returned >= 0),
+  qty_lost           numeric(14, 3) not null default 0 check (qty_lost >= 0),
+  unit_cost          numeric(12, 2) check (unit_cost >= 0),
+  constraint ck_stock_transfer_lines_accounted check (qty_received + qty_returned + qty_lost <= qty_sent),
+  constraint uq_stock_transfer_lines_product unique (stock_transfer_id, product_id)
+);
+comment on table stock_transfer_lines is 'Counted items on a transfer: sent, then received, returned or lost (0159)';
+create index if not exists idx_stock_transfer_lines_product on stock_transfer_lines (product_id);
+
+alter table stock_transfer_lines enable row level security;
+drop policy if exists stock_transfer_lines_staff_select on stock_transfer_lines;
+create policy stock_transfer_lines_staff_select on stock_transfer_lines for select to authenticated using (is_staff());
+revoke all on stock_transfer_lines from anon, authenticated;
+grant select on stock_transfer_lines to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on stock_transfer_lines;
+create trigger trg_enforce_staff_writer before insert or update or delete on stock_transfer_lines
+  for each statement execute function enforce_staff_writer();
+
+-- Racquet frames: the status each had before it went, and its outcome (0160).
+create table if not exists stock_transfer_units (
+  stock_transfer_id  uuid not null references stock_transfers (id) on delete cascade,
+  product_unit_id    uuid not null references product_units (id),
+  status_before      text check (status_before in ('in_stock', 'demo')),
+  outcome            text check (outcome in ('received', 'returned', 'lost')),
+  outcome_at         timestamptz,
+  outcome_by         uuid references profiles (id),
+  primary key (stock_transfer_id, product_unit_id),
+  constraint ck_stock_transfer_units_outcome check ((outcome is null) = (outcome_at is null))
+);
+comment on table stock_transfer_units is 'Racquet frames on a transfer (0159)';
+create index if not exists idx_stock_transfer_units_unit on stock_transfer_units (product_unit_id);
+
+alter table stock_transfer_units enable row level security;
+drop policy if exists stock_transfer_units_staff_select on stock_transfer_units;
+create policy stock_transfer_units_staff_select on stock_transfer_units for select to authenticated using (is_staff());
+revoke all on stock_transfer_units from anon, authenticated;
+grant select on stock_transfer_units to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on stock_transfer_units;
+create trigger trg_enforce_staff_writer before insert or update or delete on stock_transfer_units
+  for each statement execute function enforce_staff_writer();
+
+-- 2. On the way --------------------------------------------------------------------
+alter table product_units drop constraint if exists product_units_status_check;
+alter table product_units add constraint product_units_status_check
+  check (status in ('in_stock', 'sold', 'demo', 'assigned', 'retired', 'in_transit'));
+
+-- 3. Movements point at their transfer -----------------------------------------------
+alter table inventory_txns add column if not exists stock_transfer_id uuid references stock_transfers (id);
+create index if not exists idx_inventory_txns_stock_transfer on inventory_txns (stock_transfer_id)
+  where stock_transfer_id is not null;
+alter table unit_status_changes add column if not exists stock_transfer_id uuid references stock_transfers (id);
+create index if not exists idx_unit_status_changes_stock_transfer on unit_status_changes (stock_transfer_id)
+  where stock_transfer_id is not null;
+
+-- 5. Frame history says where a frame went (restated from 0153) ---------------------------
+create or replace function public.log_unit_status()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+begin
+  if tg_op = 'UPDATE' and new.status is not distinct from old.status
+     and new.location_id is not distinct from old.location_id then
+    return new;
+  end if;
+  insert into unit_status_changes (product_unit_id, from_status, to_status, reason, sale_id, refund_id, changed_by,
+                                   stock_count_id, location_id, stock_transfer_id)
+  values (
+    new.id,
+    case when tg_op = 'UPDATE' then old.status end,
+    new.status,
+    coalesce(
+      nullif(current_setting('acestock.unit_status_reason', true), ''),
+      -- A frame that changes stores says so (0159).
+      case when tg_op = 'UPDATE' and new.location_id is distinct from old.location_id then
+        'Moved from ' || (select name from locations where id = old.location_id)
+        || ' to ' || (select name from locations where id = new.location_id)
+      end),
+    case when new.status = 'sold' then new.sale_id end,
+    nullif(current_setting('acestock.unit_refund_id', true), '')::uuid,
+    auth.uid(),
+    nullif(current_setting('acestock.unit_stock_count_id', true), '')::uuid,
+    new.location_id,
+    nullif(current_setting('acestock.unit_stock_transfer_id', true), '')::uuid
+  );
+  return new;
+end;
+$function$;
+revoke all on function log_unit_status() from public, anon, authenticated;
+
+-- 4. Preparing, sending and cancelling -------------------------------------------------
+
+-- A transfer's label, "TR-1001", as shown everywhere.
+create or replace function stock_transfer_label(p_number integer)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select 'TR-' || p_number;
+$$;
+revoke all on function stock_transfer_label(integer) from public, anon;
+grant execute on function stock_transfer_label(integer) to authenticated;
+
+-- Locks a transfer for a change at the sending store while it's a draft.
+create or replace function lock_draft_transfer(p_transfer_id uuid)
+returns stock_transfers
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer stock_transfers%rowtype;
+begin
+  select * into v_transfer from stock_transfers where id = p_transfer_id for update;
+  if not found then
+    raise exception 'Transfer not found' using errcode = 'P0002';
+  end if;
+  if v_transfer.status <> 'draft' then
+    raise exception '% has already been %', stock_transfer_label(v_transfer.number), v_transfer.status
+      using errcode = '22023';
+  end if;
+  if v_transfer.from_location_id is distinct from current_location_id() then
+    raise exception '% is being sent from %: change it there', stock_transfer_label(v_transfer.number),
+      (select name from locations where id = v_transfer.from_location_id)
+      using errcode = '22023';
+  end if;
+  return v_transfer;
+end;
+$$;
+revoke all on function lock_draft_transfer(uuid) from public, anon, authenticated;
+
+-- Saves a draft: where it goes, the counted items ([{product_id, qty}]), the
+-- frames ([unit id, …]) and a note. With no id, starts a new transfer from
+-- this register's store. Each save replaces the draft's items.
+create or replace function save_stock_transfer(p_transfer_id uuid, p_to_location_id uuid, p_lines jsonb,
+                                               p_unit_ids jsonb, p_note text default null)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer stock_transfers%rowtype;
+  v_from     uuid := current_location_id();
+  v_line     jsonb;
+  v_product  products%rowtype;
+  v_qty      numeric;
+  v_unit     product_units%rowtype;
+  v_unit_id  uuid;
+begin
+  perform require_staff();
+  if p_to_location_id is null then
+    raise exception 'Choose which store to send it to' using errcode = '22023';
+  end if;
+  if p_to_location_id = v_from then
+    raise exception 'Choose another store: this is where it''s being sent from' using errcode = '22023';
+  end if;
+  if not exists (select 1 from locations where id = p_to_location_id and is_active) then
+    raise exception 'That store isn''t in use' using errcode = '22023';
+  end if;
+  if char_length(btrim(p_note)) > 1000 then
+    raise exception 'Keep the note to 1000 characters' using errcode = '22023';
+  end if;
+  if p_lines is not null and jsonb_typeof(p_lines) <> 'array'
+     or p_unit_ids is not null and jsonb_typeof(p_unit_ids) <> 'array' then
+    raise exception 'Items must be lists' using errcode = '22023';
+  end if;
+
+  if p_transfer_id is null then
+    insert into stock_transfers (from_location_id, to_location_id, note)
+    values (v_from, p_to_location_id, nullif(btrim(p_note), ''))
+    returning * into v_transfer;
+  else
+    v_transfer := lock_draft_transfer(p_transfer_id);
+    update stock_transfers set to_location_id = p_to_location_id, note = nullif(btrim(p_note), '')
+     where id = v_transfer.id;
+    delete from stock_transfer_lines where stock_transfer_id = v_transfer.id;
+    delete from stock_transfer_units where stock_transfer_id = v_transfer.id;
+  end if;
+
+  for v_line in select value from jsonb_array_elements(coalesce(p_lines, '[]')) loop
+    select * into v_product from products where id = (v_line ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'Unknown product %', v_line ->> 'product_id' using errcode = 'P0002';
+    end if;
+    if v_product.is_serialized then
+      raise exception '% is tracked by frame: add the frames themselves',
+        trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+    end if;
+    v_qty := (v_line ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty is null or v_qty <= 0 or v_qty > 99999 then
+      raise exception 'Enter how many % to send (up to 99,999)',
+        trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+    end if;
+    if exists (select 1 from stock_transfer_lines where stock_transfer_id = v_transfer.id and product_id = v_product.id) then
+      raise exception '% is on the list twice', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+    insert into stock_transfer_lines (stock_transfer_id, product_id, qty_sent)
+    values (v_transfer.id, v_product.id, v_qty);
+  end loop;
+
+  for v_unit_id in select (value #>> '{}')::uuid from jsonb_array_elements(coalesce(p_unit_ids, '[]')) loop
+    select * into v_unit from product_units where id = v_unit_id;
+    if not found then
+      raise exception 'Unknown frame %', v_unit_id using errcode = 'P0002';
+    end if;
+    if v_unit.location_id is distinct from v_from then
+      raise exception 'Frame % is at %, not here', coalesce(v_unit.barcode, v_unit.id::text),
+        (select name from locations where id = v_unit.location_id) using errcode = '22023';
+    end if;
+    if exists (select 1 from stock_transfer_units where stock_transfer_id = v_transfer.id and product_unit_id = v_unit_id) then
+      raise exception 'Frame % is on the list twice', coalesce(v_unit.barcode, v_unit.id::text)
+        using errcode = '22023';
+    end if;
+    insert into stock_transfer_units (stock_transfer_id, product_unit_id) values (v_transfer.id, v_unit_id);
+  end loop;
+
+  return v_transfer.id;
+end;
+$$;
+comment on function save_stock_transfer(uuid, uuid, jsonb, jsonb, text) is
+  'Saves a draft transfer from this register''s store: where to, counted items, frames and a note (0159)';
+revoke all on function save_stock_transfer(uuid, uuid, jsonb, jsonb, text) from public, anon;
+grant execute on function save_stock_transfer(uuid, uuid, jsonb, jsonb, text) to authenticated;
+
+-- Sends a draft: its items leave this store and are on the way.
+create or replace function send_stock_transfer(p_transfer_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer stock_transfers%rowtype;
+  v_to_name  text;
+  v_line     record;
+  v_unit     record;
+  v_on_hand  numeric;
+  v_block    boolean := coalesce((select block_oversell from settings where id), false);
+begin
+  perform require_staff();
+  v_transfer := lock_draft_transfer(p_transfer_id);
+  if not exists (select 1 from stock_transfer_lines where stock_transfer_id = v_transfer.id)
+     and not exists (select 1 from stock_transfer_units where stock_transfer_id = v_transfer.id) then
+    raise exception 'Add something to send first' using errcode = '22023';
+  end if;
+  select name into v_to_name from locations where id = v_transfer.to_location_id and is_active;
+  if not found then
+    raise exception 'That store isn''t in use any more: choose another' using errcode = '22023';
+  end if;
+
+  -- Products in id order, then frames in id order: the order a sale locks them.
+  perform 1 from products p
+   where p.id in (select product_id from stock_transfer_lines where stock_transfer_id = v_transfer.id
+                  union
+                  select u.product_id from stock_transfer_units t join product_units u on u.id = t.product_unit_id
+                   where t.stock_transfer_id = v_transfer.id)
+   order by p.id
+     for no key update;
+  perform 1 from product_units u
+   where u.id in (select product_unit_id from stock_transfer_units where stock_transfer_id = v_transfer.id)
+   order by u.id
+     for update;
+
+  for v_line in
+    select l.id, l.product_id, l.qty_sent, p.cost, trim(coalesce(p.brand || ' ', '') || p.name) as name
+      from stock_transfer_lines l join products p on p.id = l.product_id
+     where l.stock_transfer_id = v_transfer.id
+     order by l.product_id
+  loop
+    if v_block then
+      select coalesce(sum(qty), 0) into v_on_hand from inventory_txns
+       where product_id = v_line.product_id and location_id = v_transfer.from_location_id;
+      if v_on_hand < v_line.qty_sent then
+        raise exception 'Only % of % on hand here', trim_scale(v_on_hand), v_line.name using errcode = '22023';
+      end if;
+    end if;
+    insert into inventory_txns (txn_type, product_id, qty, unit_cost, note, location_id, stock_transfer_id)
+    values ('transfer', v_line.product_id, -v_line.qty_sent, v_line.cost,
+            'Sent to ' || v_to_name || ' on ' || stock_transfer_label(v_transfer.number),
+            v_transfer.from_location_id, v_transfer.id);
+    update stock_transfer_lines set unit_cost = v_line.cost where id = v_line.id;
+  end loop;
+
+  perform set_config('acestock.unit_status_reason',
+                     'Sent to ' || v_to_name || ' on ' || stock_transfer_label(v_transfer.number), true);
+  perform set_config('acestock.unit_stock_transfer_id', v_transfer.id::text, true);
+  for v_unit in
+    select u.id, u.status, u.location_id, coalesce(u.barcode, 'without a barcode') as code
+      from stock_transfer_units t join product_units u on u.id = t.product_unit_id
+     where t.stock_transfer_id = v_transfer.id
+     order by u.id
+  loop
+    if v_unit.location_id is distinct from v_transfer.from_location_id then
+      raise exception 'Frame % is at % now, not here', v_unit.code,
+        (select name from locations where id = v_unit.location_id) using errcode = '22023';
+    end if;
+    if v_unit.status not in ('in_stock', 'demo') then
+      raise exception 'Frame % is %, so it can''t be sent', v_unit.code,
+        case v_unit.status when 'assigned' then 'out on a demo loan'
+                           when 'in_transit' then 'already on the way somewhere'
+                           else v_unit.status end
+        using errcode = '22023';
+    end if;
+    update stock_transfer_units set status_before = v_unit.status
+     where stock_transfer_id = v_transfer.id and product_unit_id = v_unit.id;
+    update product_units set status = 'in_transit', updated_at = now() where id = v_unit.id;
+  end loop;
+  perform set_config('acestock.unit_status_reason', '', true);
+  perform set_config('acestock.unit_stock_transfer_id', '', true);
+
+  update stock_transfers set status = 'sent', sent_at = now(), sent_by = auth.uid() where id = v_transfer.id;
+end;
+$$;
+comment on function send_stock_transfer(uuid) is 'Sends a draft transfer: its items leave this store and are on the way (0159)';
+revoke all on function send_stock_transfer(uuid) from public, anon;
+grant execute on function send_stock_transfer(uuid) to authenticated;
+
+-- Cancels a draft. A sent transfer is finished instead (0160).
+create or replace function cancel_stock_transfer(p_transfer_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer stock_transfers%rowtype;
+begin
+  perform require_staff();
+  v_transfer := lock_draft_transfer(p_transfer_id);
+  update stock_transfers set status = 'cancelled', cancelled_at = now(), cancelled_by = auth.uid()
+   where id = v_transfer.id;
+end;
+$$;
+comment on function cancel_stock_transfer(uuid) is 'Cancels a draft transfer (0159)';
+revoke all on function cancel_stock_transfer(uuid) from public, anon;
+grant execute on function cancel_stock_transfer(uuid) to authenticated;
+
+-- >>> supabase/migrations/0160_receive_stock_transfers.sql
+-- =============================================================================
+-- 0160_receive_stock_transfers.sql — receiving what another store sent (AceStock, Phase 6D)
+--
+--   1. receive_stock_transfer: the destination store checks in what arrived,
+--      all at once or a box at a time. Counted items come in as a "transfer"
+--      +qty at the cost they were sent at; frames move to the store and go
+--      back to what they were (in stock or demo). When nothing is left on the
+--      way, the transfer is received.
+--   2. finish_stock_transfer (admins): settles a transfer that won't fully
+--      arrive. What is named as returned goes back into the sending store;
+--      the rest is lost: written off at the sending store ("Lost in transfer
+--      TR-1001") so it shows with the other write-offs, and lost frames are
+--      retired.
+--   3. stock_on_the_way: what each store is still waiting for, per product.
+--
+-- Lock order is transfer → products by id → frames by id, as in 0159.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Receiving -------------------------------------------------------------------------
+
+-- Locks a sent transfer. Internal.
+create or replace function lock_sent_transfer(p_transfer_id uuid)
+returns stock_transfers
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer stock_transfers%rowtype;
+begin
+  select * into v_transfer from stock_transfers where id = p_transfer_id for update;
+  if not found then
+    raise exception 'Transfer not found' using errcode = 'P0002';
+  end if;
+  if v_transfer.status <> 'sent' then
+    raise exception '% is %, not on the way', stock_transfer_label(v_transfer.number),
+      case v_transfer.status when 'draft' then 'still a draft' else v_transfer.status end
+      using errcode = '22023';
+  end if;
+  return v_transfer;
+end;
+$$;
+revoke all on function lock_sent_transfer(uuid) from public, anon, authenticated;
+
+-- Locks a transfer's products then its frames, in id order. Internal.
+create or replace function lock_transfer_items(p_transfer_id uuid)
+returns void
+language sql
+set search_path = public, pg_temp
+as $$
+  select 1 from products p
+   where p.id in (select product_id from stock_transfer_lines where stock_transfer_id = p_transfer_id
+                  union
+                  select u.product_id from stock_transfer_units t join product_units u on u.id = t.product_unit_id
+                   where t.stock_transfer_id = p_transfer_id)
+   order by p.id
+     for no key update;
+  select 1 from product_units u
+   where u.id in (select product_unit_id from stock_transfer_units where stock_transfer_id = p_transfer_id)
+   order by u.id
+     for update;
+$$;
+revoke all on function lock_transfer_items(uuid) from public, anon, authenticated;
+
+-- Marks a transfer received once nothing is left on the way. Internal.
+create or replace function close_transfer_if_done(p_transfer_id uuid)
+returns boolean
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if exists (select 1 from stock_transfer_lines where stock_transfer_id = p_transfer_id
+              and qty_received + qty_returned + qty_lost < qty_sent)
+     or exists (select 1 from stock_transfer_units where stock_transfer_id = p_transfer_id and outcome is null) then
+    return false;
+  end if;
+  update stock_transfers set status = 'received', received_at = now(), received_by = auth.uid()
+   where id = p_transfer_id;
+  return true;
+end;
+$$;
+revoke all on function close_transfer_if_done(uuid) from public, anon, authenticated;
+
+-- Checks in what arrived at this store: counted items ([{product_id, qty}])
+-- and frames ([unit id, …]). Returns true when the transfer is all in.
+create or replace function receive_stock_transfer(p_transfer_id uuid, p_lines jsonb, p_unit_ids jsonb)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer  stock_transfers%rowtype;
+  v_from_name text;
+  v_label     text;
+  v_item      jsonb;
+  v_line      record;
+  v_qty       numeric;
+  v_unit      record;
+  v_unit_id   uuid;
+begin
+  perform require_staff();
+  v_transfer := lock_sent_transfer(p_transfer_id);
+  v_label := stock_transfer_label(v_transfer.number);
+  if v_transfer.to_location_id is distinct from current_location_id() then
+    raise exception '% is going to %: receive it there', v_label,
+      (select name from locations where id = v_transfer.to_location_id) using errcode = '22023';
+  end if;
+  if p_lines is not null and jsonb_typeof(p_lines) <> 'array'
+     or p_unit_ids is not null and jsonb_typeof(p_unit_ids) <> 'array' then
+    raise exception 'Items must be lists' using errcode = '22023';
+  end if;
+  if coalesce(jsonb_array_length(p_lines), 0) = 0 and coalesce(jsonb_array_length(p_unit_ids), 0) = 0 then
+    raise exception 'Choose what arrived' using errcode = '22023';
+  end if;
+  select name into v_from_name from locations where id = v_transfer.from_location_id;
+  perform lock_transfer_items(v_transfer.id);
+
+  for v_item in select value from jsonb_array_elements(coalesce(p_lines, '[]')) loop
+    select l.id, l.qty_sent - l.qty_received - l.qty_returned - l.qty_lost as left_to_come, l.unit_cost,
+           l.product_id, trim(coalesce(p.brand || ' ', '') || p.name) as name
+      into v_line
+      from stock_transfer_lines l join products p on p.id = l.product_id
+     where l.stock_transfer_id = v_transfer.id and l.product_id = (v_item ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'That product isn''t on %', v_label using errcode = '22023';
+    end if;
+    v_qty := (v_item ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty is null or v_qty <= 0 then
+      raise exception 'Enter how many % arrived', v_line.name using errcode = '22023';
+    end if;
+    if v_qty > v_line.left_to_come then
+      raise exception 'Only % of % are still on the way', trim_scale(v_line.left_to_come), v_line.name
+        using errcode = '22023';
+    end if;
+    update stock_transfer_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    insert into inventory_txns (txn_type, product_id, qty, unit_cost, note, location_id, stock_transfer_id)
+    values ('transfer', v_line.product_id, v_qty, v_line.unit_cost,
+            'Received from ' || v_from_name || ' on ' || v_label, v_transfer.to_location_id, v_transfer.id);
+  end loop;
+
+  perform set_config('acestock.unit_status_reason', 'Received from ' || v_from_name || ' on ' || v_label, true);
+  perform set_config('acestock.unit_stock_transfer_id', v_transfer.id::text, true);
+  for v_unit_id in select (value #>> '{}')::uuid from jsonb_array_elements(coalesce(p_unit_ids, '[]')) loop
+    select t.status_before, t.outcome, coalesce(u.barcode, 'without a barcode') as code into v_unit
+      from stock_transfer_units t join product_units u on u.id = t.product_unit_id
+     where t.stock_transfer_id = v_transfer.id and t.product_unit_id = v_unit_id;
+    if not found then
+      raise exception 'That frame isn''t on %', v_label using errcode = '22023';
+    end if;
+    if v_unit.outcome is not null then
+      raise exception 'Frame % has already been %', v_unit.code, v_unit.outcome using errcode = '22023';
+    end if;
+    update product_units set status = v_unit.status_before, location_id = v_transfer.to_location_id, updated_at = now()
+     where id = v_unit_id;
+    update stock_transfer_units set outcome = 'received', outcome_at = now(), outcome_by = auth.uid()
+     where stock_transfer_id = v_transfer.id and product_unit_id = v_unit_id;
+  end loop;
+  perform set_config('acestock.unit_status_reason', '', true);
+  perform set_config('acestock.unit_stock_transfer_id', '', true);
+
+  return close_transfer_if_done(v_transfer.id);
+end;
+$$;
+comment on function receive_stock_transfer(uuid, jsonb, jsonb) is
+  'Checks in what arrived at the destination store, all at once or in parts (0160)';
+revoke all on function receive_stock_transfer(uuid, jsonb, jsonb) from public, anon;
+grant execute on function receive_stock_transfer(uuid, jsonb, jsonb) to authenticated;
+
+-- 2. Finishing (admins) ----------------------------------------------------------------------
+
+-- Settles what is still on the way: the counted items ([{product_id, qty}])
+-- and frames ([unit id, …]) named go back to the sending store; everything
+-- else still on the way is lost.
+create or replace function finish_stock_transfer(p_transfer_id uuid, p_returned_lines jsonb, p_returned_unit_ids jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_transfer stock_transfers%rowtype;
+  v_label    text;
+  v_item     jsonb;
+  v_line     record;
+  v_qty      numeric;
+  v_unit     record;
+  v_unit_id  uuid;
+begin
+  perform require_staff();
+  perform require_admin();
+  v_transfer := lock_sent_transfer(p_transfer_id);
+  v_label := stock_transfer_label(v_transfer.number);
+  if p_returned_lines is not null and jsonb_typeof(p_returned_lines) <> 'array'
+     or p_returned_unit_ids is not null and jsonb_typeof(p_returned_unit_ids) <> 'array' then
+    raise exception 'Items must be lists' using errcode = '22023';
+  end if;
+  perform lock_transfer_items(v_transfer.id);
+
+  -- What came back.
+  for v_item in select value from jsonb_array_elements(coalesce(p_returned_lines, '[]')) loop
+    select l.id, l.qty_sent - l.qty_received - l.qty_returned - l.qty_lost as left_to_come, l.unit_cost,
+           l.product_id, trim(coalesce(p.brand || ' ', '') || p.name) as name
+      into v_line
+      from stock_transfer_lines l join products p on p.id = l.product_id
+     where l.stock_transfer_id = v_transfer.id and l.product_id = (v_item ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'That product isn''t on %', v_label using errcode = '22023';
+    end if;
+    v_qty := (v_item ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty is null or v_qty <= 0 or v_qty > v_line.left_to_come then
+      raise exception 'Enter up to % of % as returned', trim_scale(v_line.left_to_come), v_line.name
+        using errcode = '22023';
+    end if;
+    update stock_transfer_lines set qty_returned = qty_returned + v_qty where id = v_line.id;
+    insert into inventory_txns (txn_type, product_id, qty, unit_cost, note, location_id, stock_transfer_id)
+    values ('transfer', v_line.product_id, v_qty, v_line.unit_cost, 'Returned from ' || v_label,
+            v_transfer.from_location_id, v_transfer.id);
+  end loop;
+
+  perform set_config('acestock.unit_status_reason', 'Returned from ' || v_label, true);
+  perform set_config('acestock.unit_stock_transfer_id', v_transfer.id::text, true);
+  for v_unit_id in select (value #>> '{}')::uuid from jsonb_array_elements(coalesce(p_returned_unit_ids, '[]')) loop
+    select t.status_before, t.outcome, coalesce(u.barcode, 'without a barcode') as code into v_unit
+      from stock_transfer_units t join product_units u on u.id = t.product_unit_id
+     where t.stock_transfer_id = v_transfer.id and t.product_unit_id = v_unit_id;
+    if not found then
+      raise exception 'That frame isn''t on %', v_label using errcode = '22023';
+    end if;
+    if v_unit.outcome is not null then
+      raise exception 'Frame % has already been %', v_unit.code, v_unit.outcome using errcode = '22023';
+    end if;
+    update product_units set status = v_unit.status_before, updated_at = now() where id = v_unit_id;
+    update stock_transfer_units set outcome = 'returned', outcome_at = now(), outcome_by = auth.uid()
+     where stock_transfer_id = v_transfer.id and product_unit_id = v_unit_id;
+  end loop;
+
+  -- The rest is lost: back into the sending store, then written off there.
+  perform set_config('acestock.unit_status_reason', 'Lost in transfer ' || v_label, true);
+  for v_line in
+    select l.id, l.product_id, l.unit_cost, l.qty_sent - l.qty_received - l.qty_returned - l.qty_lost as lost
+      from stock_transfer_lines l
+     where l.stock_transfer_id = v_transfer.id and l.qty_received + l.qty_returned + l.qty_lost < l.qty_sent
+     order by l.product_id
+  loop
+    update stock_transfer_lines set qty_lost = qty_lost + v_line.lost where id = v_line.id;
+    insert into inventory_txns (txn_type, product_id, qty, unit_cost, note, location_id, stock_transfer_id)
+    values ('transfer', v_line.product_id, v_line.lost, v_line.unit_cost, 'Lost in transfer ' || v_label,
+            v_transfer.from_location_id, v_transfer.id),
+           ('adjust', v_line.product_id, -v_line.lost, v_line.unit_cost, 'Lost in transfer ' || v_label,
+            v_transfer.from_location_id, v_transfer.id);
+  end loop;
+  update product_units set status = 'retired', updated_at = now()
+   where id in (select product_unit_id from stock_transfer_units where stock_transfer_id = v_transfer.id and outcome is null);
+  update stock_transfer_units set outcome = 'lost', outcome_at = now(), outcome_by = auth.uid()
+   where stock_transfer_id = v_transfer.id and outcome is null;
+  perform set_config('acestock.unit_status_reason', '', true);
+  perform set_config('acestock.unit_stock_transfer_id', '', true);
+
+  perform close_transfer_if_done(v_transfer.id);
+end;
+$$;
+comment on function finish_stock_transfer(uuid, jsonb, jsonb) is
+  'Admins: settles what is still on the way; named items go back to the sender, the rest is lost (0160)';
+revoke all on function finish_stock_transfer(uuid, jsonb, jsonb) from public, anon;
+grant execute on function finish_stock_transfer(uuid, jsonb, jsonb) to authenticated;
+
+-- 3. On the way ---------------------------------------------------------------------------------
+create or replace view stock_on_the_way with (security_invoker = true) as
+  select t.to_location_id as location_id, t.from_location_id, x.product_id, sum(x.qty) as qty
+    from stock_transfers t
+    cross join lateral (
+      select l.product_id, l.qty_sent - l.qty_received - l.qty_returned - l.qty_lost as qty
+        from stock_transfer_lines l where l.stock_transfer_id = t.id
+      union all
+      select u.product_id, 1
+        from stock_transfer_units su join product_units u on u.id = su.product_unit_id
+       where su.stock_transfer_id = t.id and su.outcome is null
+    ) x
+   where t.status = 'sent' and x.qty > 0
+   group by t.to_location_id, t.from_location_id, x.product_id;
+comment on view stock_on_the_way is 'What each store is still waiting for from another, per product (0160)';
+revoke all on stock_on_the_way from anon, authenticated;
+grant select on stock_on_the_way to authenticated;
+
+-- >>> supabase/migrations/0161_purchasing_by_location.sql
+-- =============================================================================
+-- 0161_purchasing_by_location.sql — ordering and reordering per store (AceStock, Phase 6D)
+--
+--   1. location_reorder_points: a store's own reorder point for a product,
+--      set by admins (set_location_reorder_point). A store without one uses
+--      the product's reorder point only if it's set to (uses_shop_reorder_points);
+--      location_stock.reorder_point and is_low follow that (6D review: a new
+--      store showed low on everything).
+--   2. Purchase orders are delivered to a store: save_purchase_order takes it
+--      (old signature dropped; default: this register's store for a new
+--      order), receive_purchase_order puts the stock there whichever register
+--      checks it in, and the emailed order ships to that store's address.
+--   3. report_reorder_suggestions takes a store (null: the whole shop). It
+--      counts stock on the way and shows how many the other stores have.
+--   4. receive_stock names this register's store and locks the product, as
+--      planned in 0154 (6D review).
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. A store's own reorder points ---------------------------------------------------------
+create table if not exists location_reorder_points (
+  location_id    uuid not null references locations (id),
+  product_id     uuid not null references products (id) on delete cascade,
+  reorder_point  integer not null check (reorder_point >= 0 and reorder_point <= 99999),
+  updated_at     timestamptz not null default now(),
+  updated_by     uuid default auth.uid() references profiles (id),
+  primary key (location_id, product_id)
+);
+comment on table location_reorder_points is 'A store''s own reorder point for a product, over the product''s (0161)';
+create index if not exists idx_location_reorder_points_product on location_reorder_points (product_id);
+
+alter table location_reorder_points enable row level security;
+drop policy if exists location_reorder_points_staff_select on location_reorder_points;
+create policy location_reorder_points_staff_select on location_reorder_points for select to authenticated using (is_staff());
+revoke all on location_reorder_points from anon, authenticated;
+grant select on location_reorder_points to authenticated;
+
+drop trigger if exists trg_enforce_staff_writer on location_reorder_points;
+create trigger trg_enforce_staff_writer before insert or update or delete on location_reorder_points
+  for each statement execute function enforce_staff_writer();
+
+-- Admins: sets a store's own reorder point for a product; null removes it, so
+-- the store goes back to the product's (if it uses those).
+create or replace function set_location_reorder_point(p_location_id uuid, p_product_id uuid, p_reorder_point integer)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform require_staff();
+  perform require_admin();
+  if not exists (select 1 from locations where id = p_location_id) then
+    raise exception 'Unknown store' using errcode = 'P0002';
+  end if;
+  if not exists (select 1 from products where id = p_product_id) then
+    raise exception 'Unknown product' using errcode = 'P0002';
+  end if;
+  if p_reorder_point is null then
+    delete from location_reorder_points where location_id = p_location_id and product_id = p_product_id;
+    return;
+  end if;
+  if p_reorder_point < 0 or p_reorder_point > 99999 then
+    raise exception 'Enter a reorder point from 0 to 99,999' using errcode = '22023';
+  end if;
+  insert into location_reorder_points (location_id, product_id, reorder_point)
+  values (p_location_id, p_product_id, p_reorder_point)
+  on conflict (location_id, product_id)
+  do update set reorder_point = excluded.reorder_point, updated_at = now(), updated_by = auth.uid();
+end;
+$$;
+comment on function set_location_reorder_point(uuid, uuid, integer) is
+  'Admins: a store''s own reorder point for a product; null goes back to the product''s (0161)';
+revoke all on function set_location_reorder_point(uuid, uuid, integer) from public, anon;
+grant execute on function set_location_reorder_point(uuid, uuid, integer) to authenticated;
+
+-- The store's point, else the product's if the store uses those (restated from 0153).
+create or replace view location_stock with (security_invoker = true) as
+  select p.id as product_id,
+         l.id as location_id,
+         x.on_hand,
+         r.reorder_point,
+         r.reorder_point is not null and x.on_hand <= r.reorder_point::numeric as is_low
+    from products p
+    cross join locations l
+    left join (select inventory_txns.product_id, inventory_txns.location_id, sum(inventory_txns.qty) as qty
+                 from inventory_txns
+                group by inventory_txns.product_id, inventory_txns.location_id) t
+      on t.product_id = p.id and t.location_id = l.id and not p.is_serialized
+    left join (select product_units.product_id, product_units.location_id, count(*) as qty
+                 from product_units
+                where product_units.status = 'in_stock'
+                group by product_units.product_id, product_units.location_id) u
+      on u.product_id = p.id and u.location_id = l.id and p.is_serialized
+    left join location_reorder_points lrp on lrp.location_id = l.id and lrp.product_id = p.id
+    cross join lateral (select coalesce(t.qty, u.qty::numeric, 0::numeric) as on_hand) x
+    cross join lateral (
+      select coalesce(lrp.reorder_point, case when l.uses_shop_reorder_points then p.reorder_point end) as reorder_point
+    ) r
+   where l.is_active or x.on_hand <> 0;
+
+-- 2. Purchase orders go to a store ------------------------------------------------------------
+drop function if exists save_purchase_order(uuid, uuid, jsonb, text);
+CREATE OR REPLACE FUNCTION public.save_purchase_order(p_po_id uuid, p_vendor_id uuid, p_lines jsonb, p_note text,
+                                                      p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_line      jsonb;
+  v_no        integer := 0;
+  v_product   products%rowtype;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_sku       text;
+  v_existing  po_lines%rowtype;
+  v_seen      uuid[] := '{}';
+  v_note      text := nullif(btrim(coalesce(p_note, '')), '');
+  v_store     uuid;
+begin
+  perform require_purchasing_admin();
+  if char_length(v_note) > 1000 then
+    raise exception 'Keep the note to 1,000 characters' using errcode = '22023';
+  end if;
+
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0 then
+    raise exception 'Add at least one product to the order' using errcode = '22023';
+  end if;
+
+  -- The store it's delivered to (0161): the one chosen, else this register's
+  -- for a new order, else where it was going.
+  if p_location_id is not null and not exists (select 1 from locations where id = p_location_id and is_active) then
+    raise exception 'That store isn''t in use' using errcode = '22023';
+  end if;
+
+  select * into v_vendor from vendors where id = p_vendor_id;
+  if not found then
+    raise exception 'Choose a vendor for the order' using errcode = '22023';
+  end if;
+
+  if p_po_id is null then
+    if not v_vendor.is_active then
+      raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+    end if;
+    insert into purchase_orders (vendor_id, note, location_id)
+    values (p_vendor_id, v_note, coalesce(p_location_id, current_location_id()))
+      returning * into v_po;
+  else
+    select * into v_po from purchase_orders where id = p_po_id for update;
+    if not found then
+      raise exception 'Purchase order not found' using errcode = 'P0002';
+    end if;
+    if v_po.status not in ('draft', 'sent') then
+      raise exception 'PO-% is %; it can''t be changed', v_po.number, v_po.status using errcode = '22023';
+    end if;
+    if v_po.vendor_id <> p_vendor_id then
+      if exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received > 0) then
+        raise exception 'PO-% has items received from %; its vendor can''t change', v_po.number,
+          (select name from vendors where id = v_po.vendor_id) using errcode = '22023';
+      end if;
+      if not v_vendor.is_active then
+        raise exception '% is inactive; make it active to order from it', v_vendor.name using errcode = '22023';
+      end if;
+    end if;
+    v_store := coalesce(p_location_id, v_po.location_id);
+    if v_store <> v_po.location_id
+       and exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received > 0) then
+      raise exception 'PO-% has items received at %; where it''s delivered can''t change', v_po.number,
+        (select name from locations where id = v_po.location_id) using errcode = '22023';
+    end if;
+    update purchase_orders set vendor_id = p_vendor_id, note = v_note, location_id = v_store where id = v_po.id;
+  end if;
+
+  for v_line in select value from jsonb_array_elements(p_lines) loop
+    v_no := v_no + 1;
+    if jsonb_typeof(v_line) <> 'object' or jsonb_typeof(v_line -> 'product_id') is distinct from 'string'
+       or not is_uuid(v_line ->> 'product_id') then
+      raise exception 'Line %: choose a product', v_no using errcode = '22023';
+    end if;
+    select * into v_product from products where id = (v_line ->> 'product_id')::uuid;
+    if not found then
+      raise exception 'Line %: unknown product', v_no using errcode = '22023';
+    end if;
+    if v_product.id = any(v_seen) then
+      raise exception '% is on the order twice; put it on one line', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_product.id;
+
+    if jsonb_typeof(v_line -> 'qty') is distinct from 'number' then
+      raise exception 'Line %: enter a quantity', v_no using errcode = '22023';
+    end if;
+    v_qty := (v_line ->> 'qty')::numeric;
+    perform require_half_units(v_qty, 'Quantity');
+    if v_qty <= 0 then
+      raise exception 'Line %: the quantity must be more than 0', v_no using errcode = '22023';
+    end if;
+    if v_qty > 99999 then
+      raise exception 'Line %: the quantity can be at most 99,999', v_no using errcode = '22023';
+    end if;
+    if v_product.is_serialized and v_qty <> trunc(v_qty) then
+      raise exception '% is tracked by unit; order whole units', trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+        using errcode = '22023';
+    end if;
+
+    if v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') = 'number' then
+      v_cost := (v_line ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'Line %: the unit cost can''t be negative', v_no using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'Line %: that unit cost is too large', v_no using errcode = '22023';
+      end if;
+    elsif v_line ? 'unit_cost' and jsonb_typeof(v_line -> 'unit_cost') <> 'null' then
+      raise exception 'Line %: the unit cost must be a number', v_no using errcode = '22023';
+    else
+      v_cost := null;
+    end if;
+    if v_line ? 'vendor_sku' and jsonb_typeof(v_line -> 'vendor_sku') not in ('string', 'null') then
+      raise exception 'Line %: the vendor SKU must be text', v_no using errcode = '22023';
+    end if;
+    v_sku := nullif(btrim(coalesce(v_line ->> 'vendor_sku', '')), '');
+    if char_length(v_sku) > 60 then
+      raise exception 'Line %: keep the vendor SKU to 60 characters', v_no using errcode = '22023';
+    end if;
+
+    select * into v_existing from po_lines
+     where purchase_order_id = v_po.id and product_id = v_product.id
+     for update;
+    if found then
+      if v_qty < v_existing.qty_received then
+        raise exception '% of % have been received; the order can''t be for fewer',
+          trim_scale(v_existing.qty_received), trim(coalesce(v_product.brand || ' ', '') || v_product.name)
+          using errcode = '22023';
+      end if;
+      update po_lines
+         set line_no = v_no, qty_ordered = v_qty, unit_cost = v_cost, vendor_sku = v_sku
+       where id = v_existing.id;
+    else
+      if not v_product.is_active then
+        raise exception '% is inactive; it can''t be added to an order',
+          trim(coalesce(v_product.brand || ' ', '') || v_product.name) using errcode = '22023';
+      end if;
+      insert into po_lines (purchase_order_id, line_no, product_id, vendor_sku, qty_ordered, unit_cost)
+      values (v_po.id, v_no, v_product.id, v_sku, v_qty, v_cost);
+    end if;
+  end loop;
+
+  -- Lines left off the list are removed, unless something has come in on them.
+  select l.* into v_existing from po_lines l
+   where l.purchase_order_id = v_po.id and not (l.product_id = any(v_seen)) and l.qty_received > 0
+   limit 1;
+  if found then
+    raise exception '% has been received on PO-%; it stays on the order',
+      (select trim(coalesce(brand || ' ', '') || name) from products where id = v_existing.product_id), v_po.number
+      using errcode = '22023';
+  end if;
+  delete from po_lines where purchase_order_id = v_po.id and not (product_id = any(v_seen));
+
+  -- A sent order cut down to what's already in has nothing left to wait for (0126).
+  if v_po.status = 'sent'
+     and not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_po.id;
+end;
+$function$;
+
+comment on function save_purchase_order(uuid, uuid, jsonb, text, uuid) is
+  'Admins: saves an order, delivered to a store (default: this register''s for a new one) (0161)';
+revoke all on function save_purchase_order(uuid, uuid, jsonb, text, uuid) from public, anon;
+grant execute on function save_purchase_order(uuid, uuid, jsonb, text, uuid) to authenticated;
+
+-- Stock goes into the order's store (restated from 0129).
+CREATE OR REPLACE FUNCTION public.receive_purchase_order(p_po_id uuid, p_lines jsonb, p_note text)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_po        purchase_orders%rowtype;
+  v_receipt   uuid;
+  v_el        jsonb;
+  v_line      po_lines%rowtype;
+  v_product   products%rowtype;
+  v_name      text;
+  v_qty       numeric;
+  v_cost      numeric;
+  v_open      numeric;
+  v_code      text;
+  v_codes     text[];
+  v_txn       uuid;
+  v_seen      uuid[] := '{}';
+  v_all_codes text[] := '{}';
+  v_count     integer := 0;
+begin
+  perform require_staff();
+
+  select * into v_po from purchase_orders where id = p_po_id for update;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  if v_po.status = 'draft' then
+    raise exception 'PO-% is still a draft; an admin marks it sent before it''s received', v_po.number
+      using errcode = '22023';
+  end if;
+  if v_po.status <> 'sent' then
+    raise exception 'PO-% is %; nothing more can be received on it', v_po.number, v_po.status
+      using errcode = '22023';
+  end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+  if char_length(btrim(coalesce(p_note, ''))) > 500 then
+    raise exception 'Keep the note to 500 characters' using errcode = '22023';
+  end if;
+  -- Lock the order's products in one order, so two deliveries at once (on
+  -- different orders for the same products) can't deadlock on their costs
+  -- (0126). "No key update" (0129): a sale's lines only take a key-share lock
+  -- on their products, which this doesn't block, so a sale ringing the same
+  -- products in another order can't deadlock with a delivery.
+  perform 1 from products
+   where id in (select product_id from po_lines where purchase_order_id = v_po.id)
+   order by id
+   for no key update;
+  -- The price and cost history (0130) records these cost changes as receiving.
+  perform set_config('acestock.cost_source', 'receiving', true);
+
+  -- Stock goes into the order's store, whichever register checks it in (0161).
+  insert into po_receipts (purchase_order_id, note, location_id)
+  values (v_po.id, nullif(btrim(coalesce(p_note, '')), ''), v_po.location_id)
+  returning id into v_receipt;
+
+  for v_el in select value from jsonb_array_elements(p_lines) loop
+    if jsonb_typeof(v_el) <> 'object' or jsonb_typeof(v_el -> 'po_line_id') is distinct from 'string'
+       or not is_uuid(v_el ->> 'po_line_id') then
+      raise exception 'Each received line needs its order line' using errcode = '22023';
+    end if;
+    select * into v_line from po_lines
+     where id = (v_el ->> 'po_line_id')::uuid and purchase_order_id = v_po.id
+     for update;
+    if not found then
+      raise exception 'That line isn''t on PO-%', v_po.number using errcode = '22023';
+    end if;
+    if v_line.id = any(v_seen) then
+      raise exception 'A line was sent twice; send each line once' using errcode = '22023';
+    end if;
+    v_seen := v_seen || v_line.id;
+    select * into v_product from products where id = v_line.product_id;
+    v_name := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+    -- How many: one per barcode for a racquet, the typed quantity otherwise.
+    if v_product.is_serialized then
+      if jsonb_typeof(v_el -> 'barcodes') is distinct from 'array' then
+        raise exception '% is tracked by unit; scan each frame (or leave its barcode blank)', v_name
+          using errcode = '22023';
+      end if;
+      if exists (select 1 from jsonb_array_elements(v_el -> 'barcodes') e where jsonb_typeof(e) not in ('string', 'null')) then
+        raise exception 'Each barcode for % must be text', v_name using errcode = '22023';
+      end if;
+      select coalesce(array_agg(nullif(btrim(coalesce(value #>> '{}', '')), '') order by ordinality), '{}')
+        into v_codes
+        from jsonb_array_elements(v_el -> 'barcodes') with ordinality;
+      v_qty := cardinality(v_codes);
+      if (select count(*) from unnest(v_codes) c where c is not null)
+         <> (select count(distinct c) from unnest(v_codes) c where c is not null) then
+        raise exception 'The same barcode was scanned twice for %', v_name using errcode = '22023';
+      end if;
+      select c into v_code from unnest(v_codes) c where c = any(v_all_codes) limit 1;
+      if v_code is not null then
+        raise exception 'Barcode % was scanned for two different lines', v_code using errcode = '22023';
+      end if;
+      v_all_codes := v_all_codes || array_remove(v_codes, null);
+    else
+      if v_el ? 'barcodes' then
+        raise exception '% is counted, not tracked by unit; enter a quantity', v_name using errcode = '22023';
+      end if;
+      if jsonb_typeof(v_el -> 'qty') is distinct from 'number' then
+        raise exception 'Enter how many % arrived', v_name using errcode = '22023';
+      end if;
+      v_qty := (v_el ->> 'qty')::numeric;
+      perform require_half_units(v_qty, 'Quantity');
+      if v_qty < 0 then
+        raise exception 'The quantity of % can''t be negative', v_name using errcode = '22023';
+      end if;
+    end if;
+    continue when v_qty = 0;
+
+    v_open := v_line.qty_ordered - v_line.qty_received;
+    if v_qty > v_open then
+      raise exception 'Only % of % % still open on PO-%; an admin can add more to the order first',
+        trim_scale(v_open), v_name, case when v_open = 1 then 'is' else 'are' end, v_po.number
+        using errcode = '22023';
+    end if;
+
+    -- The order's cost, unless another is entered (any staff member, 0127).
+    if jsonb_typeof(v_el -> 'unit_cost') = 'number' then
+      v_cost := (v_el ->> 'unit_cost')::numeric;
+      perform require_cents(v_cost, 'Unit cost');
+      if v_cost < 0 then
+        raise exception 'The unit cost of % can''t be negative', v_name using errcode = '22023';
+      end if;
+      if v_cost > 9999999999.99 then
+        raise exception 'The unit cost of % is too large', v_name using errcode = '22023';
+      end if;
+    elsif v_el ? 'unit_cost' and jsonb_typeof(v_el -> 'unit_cost') <> 'null' then
+      raise exception 'The unit cost of % must be a number', v_name using errcode = '22023';
+    else
+      v_cost := v_line.unit_cost;
+    end if;
+
+    if v_product.is_serialized then
+      v_txn := null;
+      foreach v_code in array v_codes loop
+        insert into product_units (product_id, barcode, po_line_id, location_id)
+        values (v_product.id, v_code, v_line.id, v_po.location_id);
+      end loop;
+    else
+      insert into inventory_txns (txn_type, product_id, qty, unit_cost, note, location_id)
+      values ('receive', v_product.id, v_qty, v_cost, 'PO-' || v_po.number, v_po.location_id)
+      returning id into v_txn;
+    end if;
+
+    insert into po_receipt_lines (po_receipt_id, po_line_id, qty, unit_cost, inventory_txn_id)
+    values (v_receipt, v_line.id, v_qty, v_cost, v_txn);
+    update po_lines set qty_received = qty_received + v_qty where id = v_line.id;
+    if v_cost is not null then
+      update products set cost = v_cost where id = v_product.id and cost is distinct from v_cost;
+    end if;
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'Enter what arrived' using errcode = '22023';
+  end if;
+
+  -- Everything in: the order is done.
+  if not exists (select 1 from po_lines where purchase_order_id = v_po.id and qty_received < qty_ordered) then
+    update purchase_orders set status = 'closed', closed_at = now(), closed_by = auth.uid() where id = v_po.id;
+  end if;
+
+  return v_receipt;
+end;
+$function$;
+revoke all on function receive_purchase_order(uuid, jsonb, text) from public, anon;
+grant execute on function receive_purchase_order(uuid, jsonb, text) to authenticated;
+
+-- The emailed order ships to its store (restated from 0129).
+CREATE OR REPLACE FUNCTION public.purchase_order_email_content(p_po_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_po        purchase_orders%rowtype;
+  v_vendor    vendors%rowtype;
+  v_settings  settings%rowtype;
+  v_zone      text;
+  v_label     text;
+  v_date      text;
+  v_address   text[];
+  v_details   text[][] := '{}';  -- {label, value}
+  v_line      record;
+  v_total     numeric := 0;
+  v_any_cost  boolean := false;
+  v_rows_html text := '';
+  v_text      text[] := '{}';
+  v_html      text;
+  i           integer;
+begin
+  select * into v_po from purchase_orders where id = p_po_id;
+  if not found then
+    raise exception 'Purchase order not found' using errcode = 'P0002';
+  end if;
+  select * into v_vendor from vendors where id = v_po.vendor_id;
+  select * into v_settings from settings where id;
+  v_zone := coalesce(v_settings.time_zone, 'UTC');
+  v_label := 'PO-' || v_po.number;
+  v_date := to_char(coalesce(v_po.sent_at, now()) at time zone v_zone, 'Mon FMDD, YYYY');
+
+  select coalesce(array_agg(btrim(l) order by n), '{}') into v_address
+    from unnest(string_to_array(coalesce(location_address(v_po.location_id), ''), E'\n')) with ordinality as a(l, n)
+   where btrim(l) <> '';
+
+  v_details := array[array['Vendor', v_vendor.name]];
+  -- With several stores, the address above is the store it's delivered to (0161).
+  if (select count(*) from locations where is_active) > 1 then
+    v_details := v_details || array[array['Ship to', (select name from locations where id = v_po.location_id)]];
+  end if;
+  if v_vendor.contact_name is not null then
+    v_details := v_details || array[array['Attention', v_vendor.contact_name]];
+  end if;
+  if v_vendor.account_number is not null then
+    v_details := v_details || array[array['Our account', v_vendor.account_number]];
+  end if;
+  if v_vendor.terms is not null then
+    v_details := v_details || array[array['Terms', v_vendor.terms]];
+  end if;
+
+  -- Header (text).
+  v_text := v_text
+    || coalesce(nullif(btrim(v_settings.shop_name), ''), 'Purchase order')
+    || v_address
+    || ''::text
+    || ('Purchase order ' || v_label)
+    || v_date;
+  for i in 1 .. array_length(v_details, 1) loop
+    v_text := v_text || (v_details[i][1] || ': ' || v_details[i][2]);
+  end loop;
+  v_text := v_text || ''::text;
+
+  for v_line in
+    select l.*, trim(coalesce(p.brand || ' ', '') || p.name) as product
+      from po_lines l
+      join products p on p.id = l.product_id
+     where l.purchase_order_id = p_po_id
+     order by l.line_no
+  loop
+    if v_line.unit_cost is not null then
+      v_any_cost := true;
+      v_total := v_total + v_line.qty_ordered * v_line.unit_cost;
+    end if;
+    v_rows_html := v_rows_html || format(
+      E'<tr style="border-bottom:1px solid #ddd;"><td style="padding:4px 8px 4px 0;font-family:monospace;">%s</td>'
+      || '<td style="padding:4px 8px 4px 0;">%s</td><td style="padding:4px 0;text-align:right;">%s</td>'
+      || '<td style="padding:4px 0 4px 8px;text-align:right;">%s</td><td style="padding:4px 0 4px 8px;text-align:right;">%s</td></tr>\n',
+      coalesce(html_escape(v_line.vendor_sku), ''),
+      html_escape(v_line.product),
+      trim_scale(v_line.qty_ordered),
+      coalesce(receipt_dollars(v_line.unit_cost), ''),
+      coalesce(receipt_dollars(v_line.qty_ordered * v_line.unit_cost), ''));
+    v_text := v_text || (
+      trim_scale(v_line.qty_ordered) || ' × ' || v_line.product
+      || coalesce(' (' || v_line.vendor_sku || ')', '')
+      || coalesce(' @ ' || receipt_dollars(v_line.unit_cost), ''));
+  end loop;
+
+  if v_any_cost then
+    v_text := v_text || ''::text || ('Total: ' || receipt_dollars(v_total));
+  end if;
+  if v_po.note is not null then
+    v_text := v_text || ''::text || ('Note: ' || v_po.note);
+  end if;
+
+  v_html := format(
+    E'<!doctype html>\n'
+    || E'<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Purchase order %s</title></head>\n'
+    || E'<body style="margin:0;padding:16px;background:#ffffff;color:#000000;font-family:Helvetica,Arial,sans-serif;font-size:14px;">\n'
+    || E'<div style="max-width:720px;margin:0 auto;">\n'
+    || E'<table role="presentation" style="width:100%%;border-collapse:collapse;margin-bottom:20px;"><tr>\n'
+    || E'<td style="vertical-align:top;">%s%s</td>\n'
+    || E'<td style="vertical-align:top;text-align:right;"><div style="font-size:18px;font-weight:bold;">Purchase order %s</div><div>%s</div></td>\n'
+    || E'</tr></table>\n'
+    || E'<table role="presentation" style="border-collapse:collapse;margin-bottom:16px;">%s</table>\n'
+    || E'<table style="width:100%%;border-collapse:collapse;">\n'
+    || E'<thead><tr style="border-bottom:1px solid #000;text-align:left;">'
+    || '<th style="padding:4px 8px 4px 0;">Vendor SKU</th><th style="padding:4px 8px 4px 0;">Item</th>'
+    || '<th style="padding:4px 0;text-align:right;">Qty</th><th style="padding:4px 0 4px 8px;text-align:right;">Unit cost</th>'
+    || E'<th style="padding:4px 0 4px 8px;text-align:right;">Total</th></tr></thead>\n'
+    || E'<tbody>\n%s</tbody></table>\n%s%s</div>\n</body></html>',
+    html_escape(v_label),
+    coalesce('<h1 style="font-size:22px;margin:0 0 4px;">' || html_escape(nullif(btrim(v_settings.shop_name), '')) || '</h1>', ''),
+    (select coalesce(string_agg('<div>' || html_escape(l) || '</div>', '' order by n), '')
+       from unnest(v_address) with ordinality as a(l, n)),
+    html_escape(v_label),
+    html_escape(v_date),
+    (select string_agg('<tr><td style="padding:2px 12px 2px 0;color:#555;">' || html_escape(v_details[n][1])
+                       || '</td><td style="padding:2px 0;font-weight:bold;">' || html_escape(v_details[n][2]) || '</td></tr>', ''
+                       order by n)
+       from generate_series(1, array_length(v_details, 1)) as n),
+    v_rows_html,
+    case when v_any_cost then
+      '<p style="text-align:right;font-weight:bold;margin:12px 0 0;">Total ' || receipt_dollars(v_total) || E'</p>\n'
+    else '' end,
+    coalesce('<p style="white-space:pre-line;border-top:1px solid #000;margin-top:16px;padding-top:8px;">'
+             || html_escape(v_po.note) || E'</p>\n', ''));
+
+  return jsonb_build_object('text', array_to_string(v_text, E'\n'), 'html', v_html);
+end;
+$function$;
+revoke all on function purchase_order_email_content(uuid) from public, anon, authenticated;
+
+-- 3. Reorder suggestions for a store -------------------------------------------------------------
+drop function if exists report_reorder_suggestions(integer, text);
+create or replace function report_reorder_suggestions(p_weeks integer, p_time_zone text, p_location_id uuid default null)
+returns table(product_id uuid, product text, brand text, vendor_id uuid, vendor text, vendor_is_active boolean,
+              vendor_sku text, is_serialized boolean, cost numeric, reorder_point integer, on_hand numeric,
+              available numeric, on_order numeric, on_the_way numeric, other_stores numeric, sold numeric,
+              suggested_qty numeric)
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_from timestamptz;
+begin
+  perform require_admin();
+  if p_weeks is null or p_weeks < 1 or p_weeks > 52 then
+    raise exception 'Choose between 1 and 52 weeks of sales' using errcode = '22023';
+  end if;
+  if p_time_zone is null or not is_time_zone(p_time_zone) then
+    raise exception 'Unknown time zone: %', p_time_zone using errcode = '22023';
+  end if;
+  if p_location_id is not null and not exists (select 1 from locations where id = p_location_id) then
+    raise exception 'Unknown store' using errcode = 'P0002';
+  end if;
+  -- From the start of the day N weeks ago, in the shop's time zone, to now.
+  v_from := (((now() at time zone p_time_zone)::date - p_weeks * 7)::timestamp) at time zone p_time_zone;
+
+  return query
+  with sold_qty as (
+    select sl.product_id as pid, sum(sl.qty)::numeric as qty
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where s.sold_at >= v_from and sl.product_id is not null
+       and (p_location_id is null or s.location_id = p_location_id)
+     group by sl.product_id
+  ), returned_qty as (
+    select sl.product_id as pid, sum(rl.qty)::numeric as qty
+      from refund_lines rl
+      join refunds r on r.id = rl.refund_id
+      join sale_lines sl on sl.id = rl.sale_line_id
+     where r.refunded_at >= v_from and sl.product_id is not null
+       and (p_location_id is null or r.location_id = p_location_id)
+     group by sl.product_id
+  ), consumed_qty as (
+    -- String used on string jobs leaves stock as a 'consume' entry, not a sale line.
+    select t.product_id as pid, -sum(t.qty)::numeric as qty
+      from inventory_txns t
+     where t.txn_type = 'consume' and t.created_at >= v_from
+       and (p_location_id is null or t.location_id = p_location_id)
+     group by t.product_id
+  ), ordered as (
+    select l.product_id as pid, sum(l.qty_ordered - l.qty_received) as qty
+      from po_lines l
+      join purchase_orders o on o.id = l.purchase_order_id
+     where o.status in ('draft', 'sent')
+       and (p_location_id is null or o.location_id = p_location_id)
+     group by l.product_id
+  ), coming as (
+    -- Sent from one store and not yet in at another (0160): part of the shop's
+    -- stock, and on its way to this store.
+    select w.product_id as pid, sum(w.qty) as qty
+      from stock_on_the_way w
+     where p_location_id is null or w.location_id = p_location_id
+     group by w.product_id
+  ), elsewhere as (
+    select ls.product_id as pid, sum(greatest(ls.on_hand, 0)) as qty
+      from location_stock ls
+      join locations lo on lo.id = ls.location_id and lo.is_active
+     where p_location_id is not null and ls.location_id <> p_location_id
+     group by ls.product_id
+  ), stock as (
+    select pa.product_id as pid, pa.on_hand, pa.available, p.reorder_point as point
+      from product_available pa
+      join products p on p.id = pa.product_id
+     where p_location_id is null
+    union all
+    select la.product_id, la.on_hand, la.available, ls.reorder_point
+      from location_available la
+      join location_stock ls on ls.product_id = la.product_id and ls.location_id = la.location_id
+     where la.location_id = p_location_id
+  ), low as (
+    select p.id, p.brand, p.name, p.vendor_id, p.vendor_sku, p.is_serialized, p.cost, st.point,
+           st.on_hand, st.available,
+           coalesce(o.qty, 0) as on_order,
+           coalesce(c.qty, 0) as on_the_way,
+           coalesce(e.qty, 0) as other_stores,
+           greatest(coalesce(sq.qty, 0) - coalesce(rq.qty, 0), 0) + greatest(coalesce(cq.qty, 0), 0) as sold
+      from products p
+      join stock st on st.pid = p.id
+      left join ordered o on o.pid = p.id
+      left join coming c on c.pid = p.id
+      left join elsewhere e on e.pid = p.id
+      left join sold_qty sq on sq.pid = p.id
+      left join returned_qty rq on rq.pid = p.id
+      left join consumed_qty cq on cq.pid = p.id
+     where p.is_active
+       and st.point is not null
+       and (st.on_hand <= st.point or st.available <= st.point)
+  )
+  select l.id,
+         trim(coalesce(l.brand, '') || ' ' || l.name),
+         nullif(trim(l.brand), ''),
+         l.vendor_id,
+         v.name,
+         v.is_active,
+         l.vendor_sku,
+         l.is_serialized,
+         l.cost,
+         l.point,
+         l.on_hand,
+         l.available,
+         l.on_order,
+         l.on_the_way,
+         l.other_stores,
+         l.sold,
+         greatest(ceil(l.point + l.sold - l.available - l.on_order - l.on_the_way), 0)
+    from low l
+    left join vendors v on v.id = l.vendor_id
+   order by v.name nulls last, l.vendor_id, l.brand nulls last, l.name, l.id;
+end;
+$$;
+comment on function report_reorder_suggestions(integer, text, uuid) is
+  'Admins: what to reorder, for a store or (null) the whole shop, counting what''s on order and on the way (0161)';
+revoke all on function report_reorder_suggestions(integer, text, uuid) from public, anon;
+grant execute on function report_reorder_suggestions(integer, text, uuid) to authenticated;
+
+-- 4. Receiving outside an order (restated from 0154) ----------------------------------------------
+CREATE OR REPLACE FUNCTION public.receive_stock(p_product_id uuid, p_qty numeric, p_unit_cost numeric, p_location text, p_note text)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_id         uuid := gen_random_uuid();
+  v_serialized boolean;
+  v_name       text;
+begin
+  perform require_cents(p_unit_cost, 'Unit cost');
+  perform require_half_units(p_qty, 'Quantity');
+  if p_qty is null or p_qty <= 0 then
+    raise exception 'Receive quantity must be positive';
+  end if;
+  -- Lock the product, as adjust_stock does, so a sale of it waits (0161).
+  select is_serialized, trim(coalesce(brand || ' ', '') || name) into v_serialized, v_name
+    from products where id = p_product_id
+    for no key update;
+  if not found then
+    raise exception 'Unknown product_id %', p_product_id;
+  end if;
+  if v_serialized then
+    raise exception '% is tracked by unit; receive each one with its own barcode', v_name;
+  end if;
+  insert into inventory_txns (id, txn_type, product_id, qty, unit_cost, location, note, location_id)
+  values (v_id, 'receive', p_product_id, p_qty, p_unit_cost, nullif(trim(p_location),''), nullif(trim(p_note),''),
+          current_location_id());
+  return v_id;
+end;
+$function$;
+revoke all on function receive_stock(uuid, numeric, numeric, text, text) from public, anon;
+grant execute on function receive_stock(uuid, numeric, numeric, text, text) to authenticated;
+
+-- >>> supabase/migrations/0162_stock_counts_by_location.sql
+-- =============================================================================
+-- 0162_stock_counts_by_location.sql — counting each store's stock (AceStock, Phase 6D)
+--
+--   1. One open count per store: the unique index moves to location_id. A
+--      count is started at this register's store and lists that store's
+--      products. Scanning or typing quantities into another store's count is
+--      refused; posting and cancelling (admins) work from any register.
+--   2. Expected numbers are the count's store's: stock_on_hand_at takes a store
+--      (the old two-argument one is dropped), and stock_count_frames lists only
+--      that store's frames as expected. A frame seen here that's recorded at
+--      another store is "other_store": it counts as found, and posting moves it
+--      here. A frame seen here that's on its way in a transfer is "in_transit":
+--      it isn't counted or moved; the transfer is received first.
+--   3. Count posts take turns (one advisory lock), so two stores posting at
+--      once can't lose a frame one found and the other missed. Sales don't
+--      wait for it.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. One open count per store ---------------------------------------------------------------
+drop index if exists uq_stock_counts_one_open;
+create unique index if not exists uq_stock_counts_one_open_per_location
+  on stock_counts (location_id) where status = 'open';
+
+-- 2. On hand at a store at a moment ---------------------------------------------------------
+drop function if exists stock_on_hand_at(uuid, timestamptz);
+create or replace function stock_on_hand_at(p_product_id uuid, p_at timestamptz, p_location_id uuid)
+returns numeric
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select coalesce(sum(t.qty), 0) - coalesce(sum(t.qty) filter (where t.created_at > p_at), 0)
+    from inventory_txns t
+   where t.product_id = p_product_id and t.location_id = p_location_id;
+$$;
+comment on function stock_on_hand_at(uuid, timestamptz, uuid) is
+  'Internal: how many of a counted product a store had at a moment (0162)';
+revoke all on function stock_on_hand_at(uuid, timestamptz, uuid) from public, anon, authenticated;
+
+-- The frames a count expects or saw (restated from 0133). Expected: the
+-- count's store's frames. Seen here but recorded at another store:
+-- other_store. Seen here but on the way in a transfer: in_transit.
+create or replace view stock_count_frames with (security_invoker = true) as
+  select l.stock_count_id,
+         u.id as product_unit_id,
+         u.product_id,
+         u.barcode,
+         u.status,
+         u.created_at,
+         s.product_unit_id is not null as seen,
+         s.seen_at,
+         case
+           when c.status <> 'open' then
+             case
+               when s.product_unit_id is not null and u.status = 'in_stock' then 'found'
+               when s.product_unit_id is not null then 'check'
+               else 'missing'
+             end
+           when s.product_unit_id is not null and u.status = 'in_stock' and u.location_id = c.location_id then 'found'
+           when s.product_unit_id is not null and u.status = 'in_stock' then 'other_store'
+           when s.product_unit_id is not null and u.status = 'in_transit' then 'in_transit'
+           when s.product_unit_id is not null and u.status = 'retired'
+                and (select h.stock_count_id from unit_status_changes h
+                      where h.product_unit_id = u.id and h.to_status = 'retired'
+                      order by h.changed_at desc limit 1) is not null then 'back_in_stock'
+           when s.product_unit_id is not null then 'check'
+           when u.created_at > c.started_at
+                or exists (select 1 from unit_status_changes h
+                            where h.product_unit_id = u.id and h.to_status = 'in_stock'
+                              and h.changed_at > c.started_at) then 'new'
+           when exists (select 1 from held_tickets t
+                          cross join lateral jsonb_array_elements(t.ticket -> 'lines') x(value)
+                         where t.expires_at > now() and (x.value ->> 'productUnitId') = u.id::text) then 'held'
+           when not l.in_area
+                or not exists (select 1 from stock_count_units s2
+                                 join product_units u2 on u2.id = s2.product_unit_id
+                                where s2.stock_count_id = l.stock_count_id and u2.product_id = l.product_id) then 'uncounted'
+           else 'missing'
+         end as outcome,
+         u.location_id
+    from stock_count_lines l
+    join stock_counts c on c.id = l.stock_count_id
+    join products p on p.id = l.product_id and p.is_serialized
+    join product_units u on u.product_id = l.product_id
+    left join stock_count_units s on s.stock_count_id = l.stock_count_id and s.product_unit_id = u.id
+   where (   (c.status = 'open' and u.status = 'in_stock' and u.location_id = c.location_id)
+          or s.product_unit_id is not null
+          or (c.status = 'posted'
+              and exists (select 1 from unit_status_changes h
+                           where h.product_unit_id = u.id and h.stock_count_id = c.id and h.to_status = 'retired')))
+     and (c.status <> 'open' or s.product_unit_id is not null or u.barcode is null or auth.uid() is null or is_admin());
+
+-- 3. Counting at the count's store ------------------------------------------------------------
+
+-- Locks an open count for counting into it, at its own store (0162). Internal.
+CREATE OR REPLACE FUNCTION public.lock_open_stock_count(p_count_id uuid)
+ RETURNS stock_counts
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_count stock_counts%rowtype;
+begin
+  select * into v_count from stock_counts where id = p_count_id for share;
+  if not found then
+    raise exception 'Stock count not found' using errcode = 'P0002';
+  end if;
+  if v_count.status <> 'open' then
+    raise exception 'SC-% is %; nothing more can be counted in it', v_count.number, v_count.status
+      using errcode = '55000';
+  end if;
+  if v_count.location_id <> current_location_id() then
+    raise exception 'SC-% is counting %; switch to that store to count in it', v_count.number,
+      (select name from locations where id = v_count.location_id) using errcode = '22023';
+  end if;
+  return v_count;
+end;
+$function$;
+revoke all on function lock_open_stock_count(uuid) from public, anon, authenticated;
+
+-- A count is started at this register's store, over that store's products (restated from 0131).
+CREATE OR REPLACE FUNCTION public.start_stock_count(p_category_ids uuid[], p_brands text[], p_note text)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_categories uuid[];
+  v_brands     text[];
+  v_note       text := nullif(btrim(coalesce(p_note, '')), '');
+  v_open       integer;
+  v_count      stock_counts%rowtype;
+  v_lines      integer;
+  v_store      uuid;
+begin
+  perform require_staff();
+  v_store := current_location_id();
+
+  select coalesce(array_agg(distinct c order by c), '{}') into v_categories
+    from unnest(coalesce(p_category_ids, '{}')) c where c is not null;
+  if exists (select 1 from unnest(v_categories) c where not exists (select 1 from categories where id = c)) then
+    raise exception 'One of the chosen categories no longer exists' using errcode = '22023';
+  end if;
+  -- An empty brand ('') is "(No brand)".
+  select coalesce(array_agg(distinct btrim(b) order by btrim(b)), '{}') into v_brands
+    from unnest(coalesce(p_brands, '{}')) b where b is not null;
+  if char_length(coalesce(v_note, '')) > 1000 then
+    raise exception 'Keep the note to 1000 characters' using errcode = '22023';
+  end if;
+
+  -- One open count per store (0162).
+  select number into v_open from stock_counts where status = 'open' and location_id = v_store;
+  if found then
+    raise exception 'SC-% is still open; post or cancel it before starting another', v_open using errcode = '22023';
+  end if;
+
+  begin
+    insert into stock_counts (category_ids, brands, note, location_id) values (v_categories, v_brands, v_note, v_store)
+      returning * into v_count;
+  exception when unique_violation then
+    -- Another register at this store started one at the same moment.
+    select number into v_open from stock_counts where status = 'open' and location_id = v_store;
+    raise exception 'SC-% is still open; post or cancel it before starting another', v_open using errcode = '22023';
+  end;
+
+  insert into stock_count_lines (stock_count_id, product_id, in_area)
+  select v_count.id, p.id, true
+    from products p
+    join location_stock s on s.product_id = p.id and s.location_id = v_store
+   where stock_count_area_has(v_categories, v_brands, p.category_id, p.brand)
+     and (p.is_active or s.on_hand <> 0);
+  get diagnostics v_lines = row_count;
+  if v_lines = 0 then
+    raise exception 'No products are in that part of the store' using errcode = '22023';
+  end if;
+
+  return v_count.id;
+end;
+$function$;
+revoke all on function start_stock_count(uuid[], text[], text) from public, anon;
+grant execute on function start_stock_count(uuid[], text[], text) to authenticated;
+
+-- What a count expects, at its store (restated from 0133).
+CREATE OR REPLACE FUNCTION public.stock_count_review(p_count_id uuid)
+ RETURNS TABLE(line_id uuid, product_id uuid, is_serialized boolean, in_area boolean, counted_qty numeric, counted_at timestamp with time zone, expected_qty numeric, variance numeric, unit_cost numeric, variance_value numeric, reason text, moved_during_count boolean)
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_status text;
+  v_store  uuid;
+begin
+  perform require_staff();
+  select c.status, c.location_id into v_status, v_store from stock_counts c where c.id = p_count_id;
+  if not found then
+    raise exception 'Stock count not found' using errcode = 'P0002';
+  end if;
+  if v_status = 'open' and auth.uid() is not null and not is_admin() then
+    raise exception 'Only an admin can see what a count expects while it''s open' using errcode = '42501';
+  end if;
+
+  return query
+  with lines as (
+    select l.*, p.is_serialized as serialized, p.cost
+      from stock_count_lines l
+      join products p on p.id = l.product_id
+     where l.stock_count_id = p_count_id
+  ),
+  frames as (
+    -- A frame recorded at another store but here counts as found (0162).
+    select f.product_id,
+           count(*) filter (where f.seen) as seen_n,
+           count(*) filter (where f.outcome in ('found', 'back_in_stock', 'other_store')) as counted_n,
+           count(*) filter (where f.outcome in ('found', 'missing')) as expected_n,
+           count(*) filter (where f.outcome = 'uncounted') as uncounted_n
+      from stock_count_frames f
+     where f.stock_count_id = p_count_id
+     group by f.product_id
+  ),
+  figures as (
+    select l.id, l.product_id, l.serialized, l.in_area, l.counted_at, l.reason,
+           case
+             when v_status = 'posted' or not l.serialized then l.counted_qty
+             when coalesce(fr.seen_n, 0) = 0 then null
+             else fr.counted_n::numeric
+           end as counted,
+           case
+             when v_status = 'posted' then l.expected_qty
+             when l.serialized and coalesce(fr.seen_n, 0) = 0 then coalesce(fr.uncounted_n, 0)::numeric
+             when l.serialized then fr.expected_n::numeric
+             else stock_on_hand_at(l.product_id, coalesce(l.counted_at, now()), v_store)
+           end as expected,
+           case when v_status = 'posted' then l.unit_cost else l.cost end as cost_each,
+           (not l.serialized and l.counted_at is not null and l.last_counted_at > l.counted_at
+            and exists (select 1 from inventory_txns t
+                         where t.product_id = l.product_id and t.location_id = v_store and t.stock_count_id is null
+                           and t.created_at > l.counted_at and t.created_at <= l.last_counted_at)) as moved
+      from lines l
+      left join frames fr on fr.product_id = l.product_id
+  )
+  select f.id, f.product_id, f.serialized, f.in_area,
+         f.counted, f.counted_at, f.expected,
+         f.counted - f.expected,
+         f.cost_each,
+         round((f.counted - f.expected) * coalesce(f.cost_each, 0), 2),
+         f.reason,
+         f.moved
+    from figures f;
+end;
+$function$;
+revoke all on function stock_count_review(uuid) from public, anon;
+grant execute on function stock_count_review(uuid) to authenticated;
+
+-- Posting, at the count's store, one post at a time (restated from 0133).
+CREATE OR REPLACE FUNCTION public.post_stock_count(p_count_id uuid, p_zero_product_ids uuid[], p_reasons jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_count      stock_counts%rowtype;
+  v_label      text;
+  v_reasons    jsonb := '{}'::jsonb;
+  v_zero       uuid[];
+  v_key        text;
+  v_value      jsonb;
+  v_product    uuid;
+  v_names      text;
+  v_line       record;
+  v_reason     text;
+  v_note       text;
+  v_expected   numeric;
+  v_counted    numeric;
+  v_variance   numeric;
+  v_txn        uuid;
+  v_retire     uuid[];
+  v_back       uuid[];
+  v_move       uuid[];
+  v_adjusted   integer := 0;
+  v_up         numeric := 0;
+  v_down       numeric := 0;
+  v_retired_n  integer := 0;
+  v_back_n     integer := 0;
+  v_moved_n    integer := 0;
+  v_rows       integer;
+begin
+  v_count := lock_stock_count_for_admin(p_count_id);
+  v_label := 'SC-' || v_count.number;
+  -- Posts take turns (0162): a frame one store missed and another found ends
+  -- up found, whichever posts first. Everything below reads after the other
+  -- post has committed.
+  perform pg_advisory_xact_lock(hashtext('acestock.post_stock_count'));
+
+  -- Reasons: an object of product id → text, at most 200 characters each.
+  if jsonb_typeof(coalesce(p_reasons, '{}'::jsonb)) is distinct from 'object' then
+    raise exception 'Reasons must be given per product' using errcode = '22023';
+  end if;
+  for v_key, v_value in select key, value from jsonb_each(coalesce(p_reasons, '{}'::jsonb)) loop
+    if jsonb_typeof(v_value) not in ('string', 'null') then
+      raise exception 'A reason must be text' using errcode = '22023';
+    end if;
+    if char_length(coalesce(v_value #>> '{}', '')) > 200 then
+      raise exception 'Keep each reason to 200 characters' using errcode = '22023';
+    end if;
+    begin
+      v_product := v_key::uuid;
+    exception when invalid_text_representation then
+      raise exception 'A reason was given for a product that isn''t in %', v_label using errcode = '22023';
+    end;
+    if not exists (select 1 from stock_count_lines l where l.stock_count_id = v_count.id and l.product_id = v_product) then
+      raise exception 'A reason was given for a product that isn''t in %', v_label using errcode = '22023';
+    end if;
+    v_reasons := v_reasons || jsonb_build_object(v_product::text, v_value);
+  end loop;
+
+  -- Products to count as 0: lines of this count not counted yet (for a racquet,
+  -- no frame seen). Named when one was counted since the review was loaded.
+  select coalesce(array_agg(distinct z), '{}') into v_zero
+    from unnest(coalesce(p_zero_product_ids, '{}')) z where z is not null;
+  if exists (select 1 from unnest(v_zero) z
+              where not exists (select 1 from stock_count_lines l where l.stock_count_id = v_count.id and l.product_id = z)) then
+    raise exception 'Only products in % can be counted as 0', v_label using errcode = '22023';
+  end if;
+  select string_agg(trim(coalesce(p.brand || ' ', '') || p.name), ', ' order by p.name) into v_names
+    from stock_count_lines l join products p on p.id = l.product_id
+   where l.stock_count_id = v_count.id and l.product_id = any(v_zero)
+     and (case when p.is_serialized
+               then exists (select 1 from stock_count_units s join product_units u on u.id = s.product_unit_id
+                             where s.stock_count_id = v_count.id and u.product_id = p.id)
+               else l.counted_qty is not null end);
+  if v_names is not null then
+    raise exception '% has been counted since, so it can''t be counted as 0. Refresh the review.', v_names
+      using errcode = '22023';
+  end if;
+  update stock_count_lines l
+     set counted_qty = 0, counted_at = now(), last_counted_at = now(), counted_by = auth.uid()
+    from products p
+   where p.id = l.product_id and not p.is_serialized
+     and l.stock_count_id = v_count.id and l.product_id = any(v_zero);
+
+  -- A reason for a product that isn't counted (and isn't counted as 0) would be lost.
+  select string_agg(trim(coalesce(p.brand || ' ', '') || p.name), ', ' order by p.name) into v_names
+    from stock_count_lines l join products p on p.id = l.product_id
+   where l.stock_count_id = v_count.id
+     and nullif(btrim(coalesce(v_reasons ->> l.product_id::text, '')), '') is not null
+     and not (l.product_id = any(v_zero))
+     and (case when p.is_serialized
+               then not exists (select 1 from stock_count_units s join product_units u on u.id = s.product_unit_id
+                                 where s.stock_count_id = v_count.id and u.product_id = p.id)
+               else l.counted_qty is null end);
+  if v_names is not null then
+    raise exception '% isn''t counted any more, so its reason can''t be kept. Refresh the review.', v_names
+      using errcode = '22023';
+  end if;
+
+  -- Products counted by quantity. Each difference is a delta against what the
+  -- count's store had when the line was counted, so sales during the post
+  -- don't matter and aren't held up.
+  for v_line in
+    select l.id, l.product_id, l.counted_qty, l.counted_at, p.cost
+      from stock_count_lines l join products p on p.id = l.product_id
+     where l.stock_count_id = v_count.id and not p.is_serialized and l.counted_qty is not null
+     order by l.product_id
+  loop
+    v_reason := nullif(btrim(coalesce(v_reasons ->> v_line.product_id::text, '')), '');
+    v_expected := stock_on_hand_at(v_line.product_id, v_line.counted_at, v_count.location_id);
+    v_variance := v_line.counted_qty - v_expected;
+    v_txn := null;
+    if v_variance <> 0 then
+      v_note := 'Stock count ' || v_label || coalesce(': ' || v_reason, '');
+      insert into inventory_txns (txn_type, product_id, qty, note, stock_count_id, location_id)
+      values ('adjust', v_line.product_id, v_variance, v_note, v_count.id, v_count.location_id)
+      returning id into v_txn;
+      v_adjusted := v_adjusted + 1;
+      if v_variance > 0 then v_up := v_up + v_variance; else v_down := v_down + v_variance; end if;
+    end if;
+    update stock_count_lines
+       set expected_qty = v_expected, unit_cost = v_line.cost, inventory_txn_id = v_txn, reason = v_reason
+     where id = v_line.id;
+  end loop;
+
+  -- Racquets, frame by frame. Each product's frames get its reason.
+  perform set_config('acestock.unit_stock_count_id', v_count.id::text, true);
+  for v_line in
+    select l.id, l.product_id, p.cost, l.product_id = any(v_zero) as zeroed
+      from stock_count_lines l join products p on p.id = l.product_id
+     where l.stock_count_id = v_count.id and p.is_serialized
+     order by l.product_id
+  loop
+    v_reason := nullif(btrim(coalesce(v_reasons ->> v_line.product_id::text, '')), '');
+    -- What the frames are before anything changes.
+    select case
+             when v_line.zeroed then 0
+             when count(*) filter (where f.seen) = 0 then null
+             else count(*) filter (where f.outcome in ('found', 'back_in_stock', 'other_store'))
+           end,
+           case
+             when v_line.zeroed or count(*) filter (where f.seen) = 0 then count(*) filter (where f.outcome = 'uncounted')
+             else count(*) filter (where f.outcome in ('found', 'missing'))
+           end,
+           coalesce(array_agg(f.product_unit_id) filter (
+             where f.outcome = 'missing' or (v_line.zeroed and f.outcome = 'uncounted')), '{}'),
+           coalesce(array_agg(f.product_unit_id) filter (where f.outcome = 'back_in_stock'), '{}'),
+           coalesce(array_agg(f.product_unit_id) filter (where f.outcome = 'other_store'), '{}')
+      into v_counted, v_expected, v_retire, v_back, v_move
+      from stock_count_frames f
+     where f.stock_count_id = v_count.id and f.product_id = v_line.product_id;
+
+    perform set_config('acestock.unit_status_reason',
+                       'Not found in stock count ' || v_label || coalesce(': ' || v_reason, ''), true);
+    update product_units set status = 'retired', updated_at = now()
+     where id = any(v_retire) and status = 'in_stock' and location_id = v_count.location_id;
+    get diagnostics v_rows = row_count;
+    v_retired_n := v_retired_n + v_rows;
+    v_down := v_down - v_rows;
+    v_variance := v_rows;
+
+    perform set_config('acestock.unit_status_reason',
+                       'Found in stock count ' || v_label || coalesce(': ' || v_reason, ''), true);
+    update product_units set status = 'in_stock', location_id = v_count.location_id, updated_at = now()
+     where id = any(v_back) and status = 'retired';
+    get diagnostics v_rows = row_count;
+    v_back_n := v_back_n + v_rows;
+    v_up := v_up + v_rows;
+    v_variance := v_variance + v_rows;
+
+    -- Frames recorded at another store but found here move here (0162); the
+    -- history says "Moved from <store> to <store>".
+    perform set_config('acestock.unit_status_reason', '', true);
+    update product_units set location_id = v_count.location_id, updated_at = now()
+     where id = any(v_move) and status = 'in_stock' and location_id <> v_count.location_id;
+    get diagnostics v_rows = row_count;
+    v_moved_n := v_moved_n + v_rows;
+    v_up := v_up + v_rows;
+    if v_variance + v_rows > 0 then v_adjusted := v_adjusted + 1; end if;
+
+    update stock_count_lines
+       set expected_qty = v_expected, counted_qty = v_counted,
+           counted_at = case when v_counted is null then null else coalesce(counted_at, now()) end,
+           last_counted_at = case when v_counted is null then null else coalesce(last_counted_at, now()) end,
+           counted_by = case when v_counted is null then null else coalesce(counted_by, auth.uid()) end,
+           unit_cost = v_line.cost, reason = v_reason
+     where id = v_line.id;
+  end loop;
+  perform set_config('acestock.unit_status_reason', '', true);
+  perform set_config('acestock.unit_stock_count_id', '', true);
+
+  update stock_counts set status = 'posted', posted_at = now(), posted_by = auth.uid() where id = v_count.id;
+
+  return jsonb_build_object('adjusted', v_adjusted, 'units_up', v_up, 'units_down', v_down,
+                            'frames_retired', v_retired_n, 'frames_back', v_back_n, 'frames_moved', v_moved_n);
+end;
+$function$;
+revoke all on function post_stock_count(uuid, uuid[], jsonb) from public, anon;
+grant execute on function post_stock_count(uuid, uuid[], jsonb) to authenticated;
+
+-- >>> supabase/migrations/0163_import_by_location.sql
+-- =============================================================================
+-- 0163_import_by_location.sql — bringing in a store's stock (AceStock, Phase 6D)
+--
+--   1. An import batch records the store its stock goes to: this register's
+--      by default, or one chosen (location_id can be set when the batch is
+--      made; it must be a store in use).
+--   2. Stock, frames and demo frames land at the batch's store, whichever
+--      register posts it.
+--   3. Opening stock with several stores: a product already here gets the
+--      file's quantity at the batch's store only if it has no history there
+--      (no stock movements, no frames). With one store nothing changes: stock
+--      already here is never added to again.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. The batch's store -----------------------------------------------------------------------
+grant insert (location_id) on import_batches to authenticated;
+drop policy if exists import_batches_admin_insert on import_batches;
+create policy import_batches_admin_insert on import_batches for insert to authenticated
+  with check (is_admin() and status = 'staged'
+              and exists (select 1 from locations l where l.id = location_id and l.is_active));
+
+-- " at Eastside" while several stores are in use, else nothing. Internal.
+create or replace function import_store_phrase(p_batch import_batches)
+returns text
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select case when (select count(*) from locations where is_active) > 1
+              then ' at ' || (select name from locations where id = p_batch.location_id)
+              else '' end;
+$$;
+revoke all on function import_store_phrase(import_batches) from public, anon, authenticated;
+
+-- Whether a product already here takes the file's quantity as opening stock
+-- at the batch's store: only with several stores, and only if it has no
+-- history there. Internal.
+create or replace function import_opening_stock_here(p_batch import_batches, p_product_id uuid)
+returns boolean
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select (select count(*) from locations where is_active) > 1
+     and not exists (select 1 from inventory_txns where product_id = p_product_id and location_id = p_batch.location_id)
+     and not exists (select 1 from product_units where product_id = p_product_id and location_id = p_batch.location_id);
+$$;
+revoke all on function import_opening_stock_here(import_batches, uuid) from public, anon, authenticated;
+
+-- Opening stock at the batch's store: a receipt for a counted product, or
+-- that many frames for a racquet. Internal.
+create or replace function import_opening_stock(p_batch import_batches, p_product_id uuid, p_serialized boolean,
+                                                p_qty numeric, p_cost numeric, p_frame_status text, p_note text)
+returns void
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if coalesce(p_qty, 0) <= 0 then
+    return;
+  end if;
+  if p_serialized then
+    insert into product_units (product_id, status, note, location_id)
+    select p_product_id, p_frame_status, p_note, p_batch.location_id from generate_series(1, p_qty::integer);
+  else
+    insert into inventory_txns (txn_type, product_id, qty, unit_cost, note, location_id)
+    values ('receive', p_product_id, p_qty, p_cost, p_note, p_batch.location_id);
+  end if;
+end;
+$$;
+revoke all on function import_opening_stock(import_batches, uuid, boolean, numeric, numeric, text, text)
+  from public, anon, authenticated;
+
+-- 2. Checking and posting a product row (restated from 0149) ----------------------------------
+CREATE OR REPLACE FUNCTION public.import_check_product(p_batch import_batches, p_data jsonb, OUT action text, OUT message text, OUT target_id uuid)
+ RETURNS record
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_notes       text[] := '{}';
+  v_cat_name    text := import_text(p_data -> 'category');
+  v_cat         record;
+  v_name        text := import_text(p_data -> 'name');
+  v_brand       text := import_text(p_data -> 'brand');
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor      text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     numeric := import_number(p_data -> 'reorder_point');
+  v_attrs       jsonb := coalesce(p_data -> 'attributes', '{}');
+  v_fields      jsonb;
+  v_key         text;
+  v_value       jsonb;
+  v_def         jsonb;
+  v_owner       text;
+  v_product     products%rowtype;
+  v_on_hand     numeric;
+  v_frames      integer;
+  v_unit        uuid;
+  v_demo_now    integer;
+  v_vendor_id   uuid;
+  v_changes     text[] := '{}';
+  v_at          text := import_store_phrase(p_batch);
+begin
+  -- Plain mistakes first: these rows can't be posted.
+  if v_cat_name is null then
+    action := 'error'; message := 'No category'; return;
+  end if;
+  select * into v_cat from import_category(p_batch, v_cat_name);
+  if not v_cat.is_known then
+    action := 'error';
+    message := format('Category "%s" isn''t set up: choose one of yours or add it', v_cat_name);
+    return;
+  end if;
+  if v_name is null then
+    action := 'error'; message := 'No product name'; return;
+  end if;
+  if char_length(v_name) > 200 or char_length(coalesce(v_brand, '')) > 100 then
+    action := 'error'; message := 'Name or brand is too long'; return;
+  end if;
+  if jsonb_typeof(v_attrs) <> 'object' then
+    action := 'error'; message := 'Fields aren''t readable'; return;
+  end if;
+  if v_price = 'NaN' or v_cost = 'NaN' or v_qty = 'NaN' or v_reorder = 'NaN' then
+    action := 'error';
+    message := 'Not a number: ' || concat_ws(', ',
+      case when v_price = 'NaN' then format('price "%s"', import_text(p_data -> 'price')) end,
+      case when v_cost = 'NaN' then format('cost "%s"', import_text(p_data -> 'cost')) end,
+      case when v_qty = 'NaN' then format('quantity "%s"', import_text(p_data -> 'qty')) end,
+      case when v_reorder = 'NaN' then format('reorder point "%s"', import_text(p_data -> 'reorder_point')) end);
+    return;
+  end if;
+  if v_price < 0 or v_cost < 0 or v_qty < 0 or v_reorder < 0 then
+    action := 'error'; message := 'Price, cost, quantity and reorder point can''t be below zero'; return;
+  end if;
+  if v_price <> round(v_price, 2) or v_cost <> round(v_cost, 2) then
+    action := 'error'; message := 'Price and cost must be in whole cents'; return;
+  end if;
+  if v_price > 9999999999.99 or v_cost > 9999999999.99 or v_qty > 1000000 or v_reorder > 1000000 then
+    action := 'error'; message := 'A price, cost, quantity or reorder point is too big: check the column'; return;
+  end if;
+  if v_reorder <> trunc(v_reorder) then
+    action := 'error'; message := 'The reorder point must be a whole number'; return;
+  end if;
+  if v_cat.serialized and v_qty <> trunc(v_qty) then
+    action := 'error'; message := format('%s are counted one by one: the quantity must be a whole number', v_cat_name); return;
+  end if;
+  if v_cat.serialized and v_qty > 1000 then
+    action := 'error'; message := 'More than 1,000 frames on one row: check the quantity column'; return;
+  end if;
+  if not v_cat.serialized and v_qty * 2 <> trunc(v_qty * 2) then
+    action := 'error'; message := 'The quantity must be whole or a half'; return;
+  end if;
+  if v_frame is not null and not v_cat.serialized then
+    action := 'error'; message := format('%s aren''t tracked one by one, so they have no frame barcodes', v_cat_name); return;
+  end if;
+  if v_frame_status not in ('in_stock', 'demo') then
+    action := 'error'; message := 'A frame is either in stock or a demo'; return;
+  end if;
+  if v_frame_status = 'demo' and not v_cat.serialized then
+    action := 'error'; message := format('%s aren''t tracked one by one, so they can''t be demos', v_cat_name); return;
+  end if;
+  if v_vendor is not null and char_length(v_vendor) > 100 then
+    action := 'error'; message := 'The vendor name is too long'; return;
+  end if;
+  if v_vendor_sku is not null and char_length(v_vendor_sku) > 60 then
+    action := 'error'; message := 'The vendor SKU is too long'; return;
+  end if;
+
+  -- Every field must be one the category has (or the batch adds), with a
+  -- usable value; a new choice for a dropdown is added when posting.
+  v_fields := import_category_fields(p_batch, v_cat.category_id, v_cat_name);
+  for v_key, v_value in select * from jsonb_each(v_attrs) loop
+    v_def := v_fields -> v_key;
+    if v_def is null then
+      action := 'error'; message := format('%s has no field "%s"', v_cat_name, v_key); return;
+    end if;
+    if jsonb_typeof(v_value) not in ('string', 'number', 'boolean') then
+      action := 'error'; message := format('"%s" isn''t a single value', v_key); return;
+    end if;
+    if v_def ->> 'value_type' = 'number' and import_number(v_value) = 'NaN' then
+      action := 'error'; message := format('%s isn''t a number: "%s"', v_key, v_value #>> '{}'); return;
+    end if;
+    if v_def ->> 'value_type' = 'bool' and import_text(v_value) is not null and import_bool(v_value) is null then
+      action := 'error'; message := format('%s isn''t yes or no: "%s"', v_key, v_value #>> '{}'); return;
+    end if;
+    if v_def ->> 'value_type' = 'enum' and import_text(v_value) is not null
+       and not (v_def -> 'enum_values') ? import_text(v_value) then
+      v_notes := v_notes || format('adds "%s" to %s', import_text(v_value), v_key);
+    end if;
+  end loop;
+  -- Compared and saved the way the product page saves them: numbers as
+  -- numbers, yes/no as true/false.
+  v_attrs := import_typed_attributes(v_fields, v_attrs);
+
+  target_id := import_product_match(v_cat.category_id, v_brand, v_name, v_attrs, v_sku, v_barcode);
+
+  -- Found by name alone, and more than one product has that name: which one
+  -- is meant can't be told.
+  if target_id is not null
+     and not exists (select 1 from products p where p.id = target_id
+                       and (p.sku = v_sku or barcode_canonical(p.barcode) = barcode_canonical(v_barcode)))
+     and (select count(*) from import_product_name_matches(v_cat.category_id, v_brand, v_name, v_attrs, v_sku, v_barcode)) > 1 then
+    target_id := null;
+    action := 'error'; message := 'More than one product here has this name: add a column with the UPC or SKU'; return;
+  end if;
+
+  -- A code already on something else can't be used again.
+  if v_barcode is not null then
+    v_owner := barcode_owner(v_barcode, 'products', target_id);
+    if v_owner is not null then
+      action := 'error'; message := format('UPC %s is already %s', v_barcode, v_owner); return;
+    end if;
+  end if;
+  if v_sku is not null and exists (select 1 from products p where p.sku = v_sku and p.id is distinct from target_id) then
+    action := 'error'; message := format('SKU %s is already another product''s', v_sku); return;
+  end if;
+  if v_frame is not null then
+    -- The product's own frame with this barcode is no clash (it's already here).
+    select u.id into v_unit from product_units u
+     where u.product_id = target_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame);
+    v_owner := barcode_owner(v_frame, 'product_units', v_unit);
+    if v_owner is not null then
+      action := 'error'; message := format('Frame barcode %s is already %s', v_frame, v_owner); return;
+    end if;
+  end if;
+
+  if target_id is null then
+    if exists (select 1 from import_product_name_matches(v_cat.category_id, v_brand, v_name, v_attrs, null, null)) then
+      v_notes := array['same name as a product here, but a different UPC or SKU']::text[] || v_notes;
+    end if;
+    if exists (select 1 from jsonb_array_elements(p_batch.new_categories) n
+                where lower(btrim(n ->> 'name')) = lower(v_cat_name)) then
+      v_notes := array[format('in the new category %s', v_cat_name)] || v_notes;
+    end if;
+    -- Required fields only bind a new product.
+    for v_key in select key from jsonb_each(v_fields) where (value ->> 'required')::boolean loop
+      if import_text(v_attrs -> v_key) is null then
+        action := 'error'; message := format('%s needs %s', v_cat_name, v_key); return;
+      end if;
+    end loop;
+    action := 'new';
+    v_frames := case when v_frame is not null then 1 else coalesce(v_qty, 0)::integer end;
+    message := concat_ws(' · ',
+      'New product',
+      case when v_cat.serialized and v_frames > 0
+           then format('%s frame%s%s', v_frames, case when v_frames = 1 then '' else 's' end,
+                       case when v_frame_status = 'demo' then ' (demo)' else '' end)
+           when not v_cat.serialized and coalesce(v_qty, 0) > 0 then format('%s on hand', trim_scale(v_qty)) end
+        || v_at,
+      case when v_vendor is not null and not exists (select 1 from vendors where lower(btrim(name)) = lower(v_vendor))
+           then format('adds vendor %s', v_vendor) end,
+      nullif(array_to_string(v_notes, ' · '), ''));
+    return;
+  end if;
+
+  -- An existing product: only what the file changes. A UPC or SKU that
+  -- belongs to a product in another category is a mix-up, not an update.
+  select * into v_product from products where id = target_id;
+  if v_product.category_id is distinct from v_cat.category_id then
+    action := 'error';
+    message := format('%s is %s in %s, not %s',
+                      coalesce('UPC ' || v_barcode, 'SKU ' || v_sku),
+                      trim(coalesce(v_product.brand || ' ', '') || v_product.name),
+                      (select name from categories where id = v_product.category_id), v_cat_name);
+    target_id := null;
+    return;
+  end if;
+  -- A SKU match whose UPC differs: the product's own UPC is never replaced.
+  if v_barcode is not null and barcode_canonical(v_product.barcode) <> barcode_canonical(v_barcode) then
+    action := 'error';
+    message := format('SKU %s is %s, which has UPC %s, not %s', v_sku,
+                      trim(coalesce(v_product.brand || ' ', '') || v_product.name), v_product.barcode, v_barcode);
+    target_id := null;
+    return;
+  end if;
+  v_notes := '{}';  -- new dropdown choices only come with a new product
+  if v_price is not null and v_price is distinct from v_product.sell_price then
+    v_changes := v_changes || format('price %s → %s', coalesce(v_product.sell_price::text, 'none'), v_price);
+  end if;
+  if v_cost is not null and v_cost is distinct from v_product.cost then
+    v_changes := v_changes || format('cost %s → %s', coalesce(v_product.cost::text, 'none'), v_cost);
+  end if;
+  if v_reorder is not null and v_reorder::integer is distinct from v_product.reorder_point then
+    v_changes := v_changes || format('reorder point %s → %s', coalesce(v_product.reorder_point::text, 'none'), v_reorder);
+  end if;
+  if v_sku is not null and v_sku is distinct from v_product.sku then
+    v_changes := v_changes || format('SKU %s', v_sku);
+  end if;
+  if v_barcode is not null and v_product.barcode is null then
+    v_changes := v_changes || format('UPC %s', v_barcode);
+  end if;
+  if v_vendor is not null then
+    -- A vendor that isn't here yet is added, so it's a change too.
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor);
+    if v_vendor_id is null or v_product.vendor_id is distinct from v_vendor_id then
+      v_changes := v_changes || format('vendor %s', v_vendor);
+    end if;
+  end if;
+  if v_vendor_sku is not null and v_vendor_sku is distinct from v_product.vendor_sku then
+    v_changes := v_changes || format('vendor SKU %s', v_vendor_sku);
+  end if;
+  if v_frame is not null and v_unit is null then
+    v_changes := v_changes || (format('adds frame %s%s', v_frame, case when v_frame_status = 'demo' then ' (demo)' else '' end) || v_at);
+  end if;
+  -- Demo frames (0145) are brought up to the file's count, never past it, so
+  -- a demo list for models already for sale adds its demos once. A demo out
+  -- with a customer ('assigned') still counts. Counted at the batch's store (0163).
+  if v_cat.serialized and v_frame is null and v_frame_status = 'demo' and v_qty is not null then
+    select count(*) into v_demo_now from product_units
+     where product_id = target_id and status in ('demo', 'assigned') and location_id = p_batch.location_id;
+    if v_qty > v_demo_now then
+      v_changes := v_changes || (format('adds %s demo frame%s', v_qty - v_demo_now, case when v_qty - v_demo_now = 1 then '' else 's' end)
+                                 || v_at);
+    end if;
+  end if;
+
+  -- Stock already here is never added to again: a second file (or the same
+  -- one twice) would count it twice. Counts are corrected with a stock count.
+  -- With several stores (0163), a store where the product has no history yet
+  -- gets the file's quantity as its opening stock.
+  if v_qty is not null and v_frame is null and v_frame_status <> 'demo' and v_qty > 0
+     and import_opening_stock_here(p_batch, target_id) then
+    v_changes := v_changes || (case when v_cat.serialized
+                                    then format('%s frame%s', trim_scale(v_qty), case when v_qty = 1 then '' else 's' end)
+                                    else format('%s on hand', trim_scale(v_qty)) end || v_at);
+  elsif v_qty is not null and v_frame is null and v_frame_status <> 'demo' then
+    select on_hand into v_on_hand from location_stock where product_id = target_id and location_id = p_batch.location_id;
+    if v_on_hand is distinct from v_qty then
+      v_notes := v_notes || format('stock stays at %s (file: %s); correct it with a stock count', trim_scale(v_on_hand), trim_scale(v_qty));
+    end if;
+  end if;
+
+  if cardinality(v_changes) = 0 then
+    action := 'skip';
+    message := concat_ws(' · ', 'Already here, no changes', nullif(array_to_string(v_notes, ' · '), ''));
+  else
+    action := 'update';
+    message := concat_ws(' · ', 'Update: ' || array_to_string(v_changes, ', '), nullif(array_to_string(v_notes, ' · '), ''));
+  end if;
+end;
+$function$;
+revoke all on function import_check_product(import_batches,jsonb) from public, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.import_post_product(p_batch import_batches, p_data jsonb, p_action text, p_target uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_note        text := 'Import IMP-' || p_batch.number;
+  v_category_id uuid := import_category_id(import_text(p_data -> 'category'));
+  v_attrs       jsonb;
+  v_price       numeric := import_number(p_data -> 'price');
+  v_cost        numeric := import_number(p_data -> 'cost');
+  v_qty         numeric := import_number(p_data -> 'qty');
+  v_reorder     integer := import_number(p_data -> 'reorder_point')::integer;
+  v_sku         text := import_text(p_data -> 'sku');
+  v_barcode     text := import_text(p_data -> 'barcode');
+  v_vendor_name text := import_text(p_data -> 'vendor');
+  v_vendor_sku  text := import_text(p_data -> 'vendor_sku');
+  v_frame       text := import_text(p_data -> 'frame_barcode');
+  v_frame_status text := coalesce(import_text(p_data -> 'frame_status'), 'in_stock');
+  v_vendor_id   uuid;
+  v_product_id  uuid := p_target;
+  v_serialized  boolean;
+begin
+  v_attrs := import_typed_attributes(
+    import_category_fields(p_batch, v_category_id, import_text(p_data -> 'category')),
+    coalesce(p_data -> 'attributes', '{}'));
+  if v_product_id is null then
+    perform import_add_enum_values(v_category_id, v_attrs);
+  end if;
+
+  if v_vendor_name is not null then
+    select id into v_vendor_id from vendors where lower(btrim(name)) = lower(v_vendor_name);
+    if v_vendor_id is null then
+      insert into vendors (name) values (v_vendor_name) returning id into v_vendor_id;
+    end if;
+  end if;
+
+  if v_product_id is null then
+    insert into products (category_id, brand, name, description, attributes, sell_price, cost,
+                          reorder_point, sku, barcode, vendor_id, vendor_sku)
+    values (v_category_id, import_text(p_data -> 'brand'), import_text(p_data -> 'name'),
+            import_text(p_data -> 'description'), v_attrs, v_price, v_cost, v_reorder, v_sku, v_barcode,
+            v_vendor_id, v_vendor_sku)
+    returning id, is_serialized into v_product_id, v_serialized;
+
+    perform import_opening_stock(p_batch, v_product_id, v_serialized, v_qty, v_cost, v_frame_status, v_note);
+  elsif p_action = 'update' then
+    update products
+       set sell_price    = coalesce(v_price, sell_price),
+           cost          = coalesce(v_cost, cost),
+           reorder_point = coalesce(v_reorder, reorder_point),
+           sku           = coalesce(v_sku, sku),
+           barcode       = coalesce(barcode, v_barcode),
+           vendor_id     = coalesce(v_vendor_id, vendor_id),
+           vendor_sku    = coalesce(v_vendor_sku, vendor_sku)
+     where id = v_product_id;
+  end if;
+
+  -- Opening stock for a product already here, at a store where it has none
+  -- yet (several stores only, 0163).
+  if p_target is not null and v_frame is null and v_frame_status <> 'demo' and coalesce(v_qty, 0) > 0
+     and import_opening_stock_here(p_batch, v_product_id) then
+    perform import_opening_stock(p_batch, v_product_id, (select is_serialized from products where id = v_product_id),
+                                 v_qty, v_cost, v_frame_status, v_note);
+  end if;
+
+  -- Demo frames of a product already here: up to the file's count (0145).
+  if p_target is not null and v_frame is null and v_frame_status = 'demo' and coalesce(v_qty, 0) > 0
+     and (select is_serialized from products where id = v_product_id) then
+    insert into product_units (product_id, status, note, location_id)
+    select v_product_id, 'demo', v_note, p_batch.location_id
+      from generate_series(1, v_qty::integer - (select count(*)::integer from product_units
+                                                where product_id = v_product_id and status in ('demo', 'assigned')
+                                                  and location_id = p_batch.location_id));
+  end if;
+
+  if v_frame is not null and not exists (
+       select 1 from product_units u
+        where u.product_id = v_product_id and barcode_canonical(u.barcode) = barcode_canonical(v_frame)) then
+    insert into product_units (product_id, barcode, status, note, location_id)
+    values (v_product_id, v_frame, v_frame_status, v_note, p_batch.location_id);
+  end if;
+
+  return v_product_id;
+end;
+$function$;
+revoke all on function import_post_product(import_batches,jsonb,text,uuid) from public, anon, authenticated;
+
+
 commit;

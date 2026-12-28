@@ -95,7 +95,7 @@ select throws_ok($$ select post_stock_count((select id from sc), array['00000000
 select is(
   post_stock_count((select id from sc), array['00000000-0000-0000-0000-0000000009e5'::uuid],
                    '{"00000000-0000-0000-0000-0000000009e1": "  Torn packs ", "00000000-0000-0000-0000-0000000009e3": ""}'),
-  '{"adjusted": 3, "units_up": 0, "units_down": -5.5, "frames_retired": 0, "frames_back": 0}'::jsonb,
+  '{"adjusted": 3, "units_up": 0, "units_down": -5.5, "frames_retired": 0, "frames_back": 0, "frames_moved": 0}'::jsonb,
   'an admin posts the count and is told what changed');
 
 select results_eq(

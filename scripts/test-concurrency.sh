@@ -34,7 +34,12 @@
 # counted product while the count is being posted (it mustn't wait), a scan
 # while the count is posted (refused), and a count posted twice at once, one
 # import posted twice at once, and an import changing products a register is
-# selling (which must queue, not deadlock).
+# selling (which must queue, not deadlock). With a second store: the last one
+# at each store sold at once, a job completed while it moves, a day closed while
+# the other store sells, the last one sold while a transfer sends it, one frame
+# on two transfers, two stores sending each other the same products, one
+# transfer received twice, one received while an admin settles it, two
+# stores' counts posted at once, and a transfer received during a count's post.
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -50,13 +55,14 @@ psql_run() { psql "$DB_URL" -v ON_ERROR_STOP=1 -qAt "$@"; }
 new_id() { psql_run -c "select gen_random_uuid()"; }
 CATEGORY=$(new_id); PRODUCT=$(new_id); LAST_UNIT_PRODUCT=$(new_id); CUSTOMER=$(new_id)
 GIFT_CARD=$(new_id); RACKET=$(new_id); JOB=$(new_id); RACKET_2=$(new_id); JOB_2=$(new_id)
-RACKET_3=$(new_id); RACKET_4=$(new_id); LAST_STRING=$(new_id); STAFF=$(new_id)
+RACKET_3=$(new_id); RACKET_4=$(new_id); LAST_STRING=$(new_id); STAFF=$(new_id); ADMIN_ID=$(new_id)
 RACKET_5=$(new_id); RACKET_6=$(new_id); JOB_5=$(new_id); JOB_6=$(new_id); STRING_A=$(new_id); STRING_B=$(new_id)
 RACKET_7=$(new_id); JOB_7=$(new_id); CUSTOMER_2=$(new_id); CUSTOMER_3=$(new_id); RACKET_8=$(new_id)
 CUSTOMER_4=$(new_id); RACKET_9=$(new_id)
 ADJUST_PRODUCT=$(new_id); UNIT_PRODUCT=$(new_id); RACQUET_CATEGORY=$(new_id); APPROVAL=$(new_id); HELD=$(new_id)
 EASTSIDE=$(new_id); TWO_STORES=$(new_id); RACKET_10=$(new_id); JOB_10=$(new_id)
 DRAWER=$(new_id); VENDOR=$(new_id); COUNT_PRODUCT=$(new_id)
+TRANSFER_ITEM=$(new_id); TRANSFER_A=$(new_id); TRANSFER_B=$(new_id)
 RUN_TAG="concurrency-$(date +%s)"
 # "false" if the setting is somehow missing, so cleanup can always restore it.
 ORIGINAL_BLOCK_OVERSELL=$(psql_run -c "select coalesce((select block_oversell from settings where id), false)::text")
@@ -99,7 +105,11 @@ cleanup() {
     update stock_count_lines set inventory_txn_id = null
      where stock_count_id in (select id from stock_counts where note = '${RUN_TAG}');
     delete from inventory_txns  where product_id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
-                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}', '${TWO_STORES}');
+                                                     '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${COUNT_PRODUCT}', '${TWO_STORES}',
+                                                     '${TRANSFER_ITEM}', '${TRANSFER_A}', '${TRANSFER_B}');
+    delete from stock_transfer_units where stock_transfer_id in (select id from stock_transfers where note = '${RUN_TAG}');
+    delete from stock_transfer_lines where stock_transfer_id in (select id from stock_transfers where note = '${RUN_TAG}');
+    delete from stock_transfers where note = '${RUN_TAG}';
     delete from stock_counts    where note = '${RUN_TAG}';
     delete from inventory_txns  where product_id in (select id from products where name = '${RUN_TAG}-import');
     delete from products        where name = '${RUN_TAG}-import';
@@ -123,12 +133,12 @@ cleanup() {
     delete from customers       where id in ('${CUSTOMER}', '${CUSTOMER_2}', '${CUSTOMER_3}', '${CUSTOMER_4}');
     delete from products        where id in ('${PRODUCT}', '${LAST_UNIT_PRODUCT}', '${LAST_STRING}',
                                              '${STRING_A}', '${STRING_B}', '${ADJUST_PRODUCT}', '${UNIT_PRODUCT}',
-                                             '${COUNT_PRODUCT}', '${TWO_STORES}');
+                                             '${COUNT_PRODUCT}', '${TWO_STORES}', '${TRANSFER_ITEM}', '${TRANSFER_A}', '${TRANSFER_B}');
     delete from categories      where id in ('${CATEGORY}', '${RACQUET_CATEGORY}');
     delete from day_closes      where location_id = '${EASTSIDE}';
-    delete from locations       where id = '${EASTSIDE}';
-    delete from profiles        where id = '${STAFF}';
-    delete from auth.users      where id = '${STAFF}';
+    delete from locations       where id = '${EASTSIDE}' or name like '${RUN_TAG} %';
+    delete from profiles        where id in ('${STAFF}', '${ADMIN_ID}');
+    delete from auth.users      where id in ('${STAFF}', '${ADMIN_ID}');
 SQL
   rm -rf "$RACE_DIR"
 }
@@ -174,6 +184,9 @@ psql_run <<SQL >/dev/null
   insert into auth.users (id, email, aud, role)
   values ('${STAFF}', '${RUN_TAG}@concurrency.test', 'authenticated', 'authenticated');
   update profiles set role = 'staff' where id = '${STAFF}';
+  insert into auth.users (id, email, aud, role)
+  values ('${ADMIN_ID}', '${RUN_TAG}-admin@concurrency.test', 'authenticated', 'authenticated');
+  update profiles set role = 'admin' where id = '${ADMIN_ID}';
   -- Two paid jobs on 20-dollar strings, for the string-change races.
   insert into products (id, category_id, brand, name, sell_price, attributes)
   select v.id, c.id, 'Concurrency', v.name, v.price, '{"color":"Black","gauge":"17"}'
@@ -816,18 +829,173 @@ check_both "the last one at each of two stores sold at once" "$n" "$(psql_run -c
   from location_stock where product_id = '${TWO_STORES}' and location_id in ('${MAIN}', '${EASTSIDE}')")" "0, 0"
 
 # 38. A job completed while it's being moved to another store (0155): completing
-#     waits, then uses the new store's string.
-n=$(race "select move_string_job('${JOB_10}', '${EASTSIDE}')" "select advance_string_job('${JOB_10}', 'complete')")
+#     waits, then uses the new store's string. Both run as staff, so the move's
+#     string check runs too (6D review).
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select move_string_job('${JOB_10}', '${EASTSIDE}')" \
+         "${AS_STAFF}; ${AT_MAIN}; select advance_string_job('${JOB_10}', 'complete')")
 check_both "a job completed while it moves to another store" "$n" "$(psql_run -c "select 'Eastside has ' || trim_scale(on_hand)
   from location_stock where product_id = '${STRING_A}' and location_id = '${EASTSIDE}'")" "Eastside has 0"
 
 # 39. One store's day closed while the other rings a sale (0156): the sale waits
-#     for the close, then goes through.
+#     for the close, then goes through, and isn't in the closing store's report.
 n=$(race "${AT_EASTSIDE}; select close_day(shop_day(now()))" \
          "${AT_MAIN}; select record_sale('[{\"product_id\":\"${PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
   '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')")
-check_both "one store's day closed while another sells" "$n" "$(psql_run -c "select count(*) || ' close' from day_closes
-  where location_id = '${EASTSIDE}' and reopened_at is null")" "1 close"
+check_both "one store's day closed while another sells" "$n" "$(psql_run -c "select count(*) || ' close, '
+  || case when max((report #>> '{sales,count}')::int)
+               = (select count(*) from sales where location_id = '${EASTSIDE}' and shop_day(sold_at) = shop_day(now()))
+          then 'only Eastside''s sales in it' else 'another store''s sale in it' end
+  from day_closes where location_id = '${EASTSIDE}' and reopened_at is null")" "1 close, only Eastside's sales in it"
+
+# 40–42: transfers between the two stores (0159).
+psql_run <<SQL >/dev/null
+  update settings set block_oversell = true where id;
+  insert into products (id, category_id, name, sell_price) values
+    ('${TRANSFER_ITEM}', '${CATEGORY}', 'Transfer last one', 20),
+    ('${TRANSFER_A}', '${CATEGORY}', 'Transfer A', 20), ('${TRANSFER_B}', '${CATEGORY}', 'Transfer B', 20);
+  insert into inventory_txns (txn_type, product_id, qty, location_id) values
+    ('receive', '${TRANSFER_ITEM}', 1, '${MAIN}'),
+    ('receive', '${TRANSFER_A}', 5, '${MAIN}'), ('receive', '${TRANSFER_A}', 5, '${EASTSIDE}'),
+    ('receive', '${TRANSFER_B}', 5, '${MAIN}'), ('receive', '${TRANSFER_B}', 5, '${EASTSIDE}');
+  insert into product_units (product_id, barcode, status, location_id)
+  values ('${UNIT_PRODUCT}', '${RUN_TAG}-T1', 'in_stock', '${MAIN}');
+SQL
+# A draft prepared at a store, as staff; prints its id.
+draft() {
+  psql_run -c "begin; ${AS_STAFF}; $1" \
+           -c "select save_stock_transfer(null, '$2', '$3'::jsonb, '$4'::jsonb, '${RUN_TAG}')" -c "commit" | tail -1
+}
+TRANSFER_UNIT=$(psql_run -c "select id from product_units where barcode = '${RUN_TAG}-T1'")
+
+# 40. The last one sold while a transfer sends it, with overselling blocked:
+#     one goes through, and Main never goes below zero.
+LAST_ONE=$(draft "${AT_MAIN}" "${EASTSIDE}" "[{\"product_id\":\"${TRANSFER_ITEM}\",\"qty\":1}]" "[]")
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select send_stock_transfer('${LAST_ONE}')" \
+         "${AS_STAFF}; ${AT_MAIN}; select record_sale('[{\"product_id\":\"${TRANSFER_ITEM}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+  '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}')")
+check "the last one sold while a transfer sends it (block overselling on)" "$n" "$(psql_run -c "select 'Main has '
+  || trim_scale(on_hand) from location_stock where product_id = '${TRANSFER_ITEM}' and location_id = '${MAIN}'")"
+
+# 41. One frame on two transfers sent at once: only one sends it.
+FIRST=$(draft "${AT_MAIN}" "${EASTSIDE}" "[]" "[\"${TRANSFER_UNIT}\"]")
+SECOND=$(draft "${AT_MAIN}" "${EASTSIDE}" "[]" "[\"${TRANSFER_UNIT}\"]")
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select send_stock_transfer('${FIRST}')" \
+         "${AS_STAFF}; ${AT_MAIN}; select send_stock_transfer('${SECOND}')")
+check "one frame sent on two transfers at once" "$n" "$(psql_run -c "select count(*) || ' sent' from stock_transfers
+  where id in ('${FIRST}', '${SECOND}') and status = 'sent'")"
+
+# 42. Main and Eastside send each other the same two products at once, listed
+#     in opposite orders: products are locked in id order, so both go through.
+TO_EAST=$(draft "${AT_MAIN}" "${EASTSIDE}" \
+  "[{\"product_id\":\"${TRANSFER_B}\",\"qty\":1},{\"product_id\":\"${TRANSFER_A}\",\"qty\":1}]" "[]")
+TO_MAIN=$(draft "${AT_EASTSIDE}" "${MAIN}" \
+  "[{\"product_id\":\"${TRANSFER_A}\",\"qty\":1},{\"product_id\":\"${TRANSFER_B}\",\"qty\":1}]" "[]")
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select send_stock_transfer('${TO_EAST}')" \
+         "${AS_STAFF}; ${AT_EASTSIDE}; select send_stock_transfer('${TO_MAIN}')")
+check_both "two stores send each other the same products at once" "$n" "$(psql_run -c "select count(*) || ' sent'
+  from stock_transfers where id in ('${TO_EAST}', '${TO_MAIN}') and status = 'sent'")" "2 sent"
+
+# 43–44: receiving (0160). AS_ADMIN signs in as an admin.
+AS_ADMIN="select set_config('request.jwt.claim.sub', '${ADMIN_ID}', true),
+  set_config('request.jwt.claims', '{\"sub\":\"${ADMIN_ID}\",\"role\":\"authenticated\"}', true);
+  set local role authenticated"
+RECEIVE=$(draft "${AT_MAIN}" "${EASTSIDE}" "[{\"product_id\":\"${TRANSFER_A}\",\"qty\":2}]" "[]")
+psql_run -c "begin; ${AS_STAFF}; ${AT_MAIN}" -c "select send_stock_transfer('${RECEIVE}')" -c "commit" >/dev/null
+
+# 43. The same box checked in at two registers at once: it's received once.
+n=$(race "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${RECEIVE}', '[{\"product_id\":\"${TRANSFER_A}\",\"qty\":2}]', '[]')" \
+         "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${RECEIVE}', '[{\"product_id\":\"${TRANSFER_A}\",\"qty\":2}]', '[]')")
+check "the same transfer received at two registers at once" "$n" "$(psql_run -c "select 'Eastside got '
+  || trim_scale(sum(qty)) from inventory_txns where stock_transfer_id = '${RECEIVE}' and qty > 0")"
+
+# 44. A transfer received while an admin finishes it as lost: one wins, and
+#     every unit is counted once.
+SETTLE=$(draft "${AT_MAIN}" "${EASTSIDE}" "[{\"product_id\":\"${TRANSFER_B}\",\"qty\":2}]" "[]")
+psql_run -c "begin; ${AS_STAFF}; ${AT_MAIN}" -c "select send_stock_transfer('${SETTLE}')" -c "commit" >/dev/null
+n=$(race "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${SETTLE}', '[{\"product_id\":\"${TRANSFER_B}\",\"qty\":2}]', '[]')" \
+         "${AS_ADMIN}; ${AT_MAIN}; select finish_stock_transfer('${SETTLE}', '[]', '[]')")
+check "a transfer received while it's finished as lost" "$n" "$(psql_run -c "select 'received '
+  || trim_scale(qty_received) || ', lost ' || trim_scale(qty_lost) from stock_transfer_lines where stock_transfer_id = '${SETTLE}'")"
+
+# 45–46: counting each store (0162). They need no open count at either store.
+OPEN_COUNT=$(psql_run -c "select coalesce((select string_agg('SC-' || number, ', ') from stock_counts
+  where status = 'open' and location_id in ('${MAIN}', '${EASTSIDE}')), '')")
+if [[ -n "$OPEN_COUNT" ]]; then
+  echo "skip   - per-store count races: ${OPEN_COUNT} is open on this database"
+else
+psql_run <<SQL >/dev/null
+  insert into product_units (product_id, barcode, status, location_id) values
+    ('${UNIT_PRODUCT}', '${RUN_TAG}-X', 'in_stock', '${EASTSIDE}'),
+    ('${UNIT_PRODUCT}', '${RUN_TAG}-Y', 'in_stock', '${EASTSIDE}');
+SQL
+# A count of the racquet category at a store, with the given frames seen; prints its id.
+frame_count() {
+  local count
+  count=$(psql_run -c "begin; ${AS_STAFF}; $1" \
+                   -c "select start_stock_count(array['${RACQUET_CATEGORY}'::uuid], null, '${RUN_TAG}')" -c "commit" | tail -1)
+  psql_run -c "begin; ${AS_STAFF}; $1" -c "select count_stock_scan('${count}', '${RUN_TAG}-' || f) from unnest(string_to_array('$2', ',')) f" \
+           -c "commit" >/dev/null
+  echo "$count"
+}
+
+# 45. Main and Eastside post their counts at once. Frame X is recorded at
+#     Eastside, but it's at Main: Eastside's count misses it and Main's finds
+#     it. Posts take turns, so X ends up in stock at Main whichever goes first.
+EAST_COUNT=$(frame_count "${AT_EASTSIDE}" "Y")
+MAIN_COUNT=$(frame_count "${AT_MAIN}" "X")
+n=$(race "${AS_ADMIN}; ${AT_EASTSIDE}; select post_stock_count('${EAST_COUNT}', null, null)" \
+         "${AS_ADMIN}; ${AT_MAIN}; select post_stock_count('${MAIN_COUNT}', null, null)")
+check_both "two stores post counts at once, one missing a frame the other found" "$n" "$(psql_run -c "select 'X '
+  || status || case when location_id = '${MAIN}' then ' at Main' else ' at Eastside' end
+  from product_units where barcode = '${RUN_TAG}-X'")" "X in_stock at Main"
+
+# 46. A transfer received at Eastside while Eastside's count is posted. Frame Z
+#     comes in after the count began, so it's "new" to the count (or not yet
+#     there): the post leaves it in stock either way.
+psql_run -c "insert into product_units (product_id, barcode, status, location_id)
+  values ('${UNIT_PRODUCT}', '${RUN_TAG}-Z', 'in_stock', '${MAIN}')" >/dev/null
+ARRIVING=$(draft "${AT_MAIN}" "${EASTSIDE}" "[]" "[\"$(psql_run -c "select id from product_units where barcode = '${RUN_TAG}-Z'")\"]")
+psql_run -c "begin; ${AS_STAFF}; ${AT_MAIN}" -c "select send_stock_transfer('${ARRIVING}')" -c "commit" >/dev/null
+EAST_COUNT=$(frame_count "${AT_EASTSIDE}" "Y")
+n=$(race "${AS_ADMIN}; ${AT_EASTSIDE}; select post_stock_count('${EAST_COUNT}', null, null)" \
+         "${AS_STAFF}; ${AT_EASTSIDE}; select receive_stock_transfer('${ARRIVING}', '[]',
+  (select jsonb_agg(product_unit_id) from stock_transfer_units where stock_transfer_id = '${ARRIVING}'))")
+check_both "a transfer received while its store's count is posted" "$n" "$(psql_run -c "select 'Z '
+  || status || case when location_id = '${EASTSIDE}' then ' at Eastside' else ' at Main' end
+  from product_units where barcode = '${RUN_TAG}-Z'")" "Z in_stock at Eastside"
+fi
+
+# 47–48: closing a store (0165) while stock comes into it. Each race has its
+#     own new, empty store; whichever goes first, the store never ends up
+#     closed with stock in it.
+new_store() {
+  psql_run -c "begin; ${AS_ADMIN}" -c "insert into locations (name) values ('${RUN_TAG} $1') returning id" -c "commit" \
+    | grep -E '^[0-9a-f-]{36}$'
+}
+store_state() {
+  psql_run -c "select case when is_active then 'open' else 'closed' end || ' with '
+    || coalesce((select trim_scale(sum(qty)) from inventory_txns where location_id = '$1'), 0) || ' in stock'
+    from locations where id = '$1'"
+}
+
+# 47. Stock is received at a store while an admin closes it: the close waits,
+#     sees the stock and is refused.
+CLOSING=$(new_store "closing 1")
+AT_CLOSING="select set_config('request.headers', '{\"x-acestock-location\":\"${CLOSING}\"}', true)"
+n=$(race "${AS_STAFF}; ${AT_CLOSING}; select receive_stock('${ADJUST_PRODUCT}', 1, null, null, '${RUN_TAG}')" \
+         "${AS_ADMIN}; ${AT_MAIN}; select set_location_active('${CLOSING}', false)")
+check "a store closed while stock comes in" "$n" "$(store_state "${CLOSING}")"
+# Empty it and close it, so later runs see only Main and Eastside.
+psql_run -c "begin; ${AS_ADMIN}; ${AT_CLOSING}" -c "select adjust_stock('${ADJUST_PRODUCT}', -1, 'count')" \
+         -c "select set_location_active('${CLOSING}', false)" -c "commit" >/dev/null
+
+# 48. An admin closes a store while stock is received there: the receipt waits,
+#     finds the store closed and is refused.
+CLOSING=$(new_store "closing 2")
+AT_CLOSING="select set_config('request.headers', '{\"x-acestock-location\":\"${CLOSING}\"}', true)"
+n=$(race "${AS_ADMIN}; ${AT_MAIN}; select set_location_active('${CLOSING}', false)" \
+         "${AS_STAFF}; ${AT_CLOSING}; select receive_stock('${ADJUST_PRODUCT}', 1, null, null, '${RUN_TAG}')")
+check "stock comes in while its store closes" "$n" "$(store_state "${CLOSING}")"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then

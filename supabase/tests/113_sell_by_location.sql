@@ -2,7 +2,7 @@
 begin;
 \ir helpers/setup.psql
 
-select plan(27);
+select plan(29);
 
 select tests.add_eastside();
 update locations set tax_rate = 10 where name = 'Eastside';
@@ -112,14 +112,26 @@ select is((string_change_quote('00000000-0000-0000-0000-000000000011', '00000000
                                '00000000-0000-0000-0000-0000000000b5') ->> 'amount')::numeric * 0.10, 2)),
           'a dearer string is taxed at 10% at Eastside');
 
--- Nothing adds up stock without saying which store, except what's still to do -----------------------------------
+-- Nothing adds up stock without saying which store, except on purpose ---------------------------
+-- Any alias or spacing counts (0165): sum(qty), sum( x.qty ), SUM(inventory_txns.qty).
 select tests.clear_authentication();
 select is(
   (select array_agg(proname::text order by proname) from pg_proc
-    where pronamespace = 'public'::regnamespace and prosrc ~ 'sum\((t\.)?qty\)' and prosrc ~ 'inventory_txns'
+    where pronamespace = 'public'::regnamespace and prosrc ~* 'sum\s*\(\s*(\w+\.)?qty\s*\)' and prosrc ~ 'inventory_txns'
       and prosrc !~ 'location_id'),
-  array['report_reorder_suggestions', 'stock_on_hand_at'],
+  null::text[],
   'functions still adding up the whole shop''s stock');
+select is(
+  (select array_agg(viewname::text order by viewname) from pg_views
+    where schemaname = 'public' and definition ~* 'sum\s*\(\s*(\w+\.)?qty\s*\)' and definition ~ 'inventory_txns'
+      and definition !~ 'location_id'),
+  array['product_stock'],
+  'only product_stock adds up every store, on purpose');
+select is(
+  (select array_agg(proname::text order by proname) from pg_proc
+    where pronamespace = 'public'::regnamespace and prosrc ~ '\mproduct_stock\M'),
+  null,
+  'and no function reads it: the reports add up the stores (0166)');
 
 select * from finish();
 rollback;

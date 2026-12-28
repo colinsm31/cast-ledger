@@ -23,6 +23,8 @@ select is(
     'cancel_import',
     -- writes: calls require_staff(), then admins only (0132)
     'cancel_stock_count',
+    -- writes: call require_staff() (0159)
+    'cancel_stock_transfer',
     'cancel_string_job', 'change_paid_string_job',
     -- writes: call require_staff() (0071)
     'check_in_demo', 'check_out_demo',
@@ -33,6 +35,8 @@ select is(
     -- writes: calls require_staff() (0131)
     'count_stock_scan',
     'ensure_gift_card',
+    -- writes: calls require_staff(), then admins only (0160)
+    'finish_stock_transfer',
     -- answer only about the caller
     'is_admin', 'is_staff',
     -- writes: calls require_staff() (0155)
@@ -55,7 +59,10 @@ select is(
     'quote_sale',
     -- writes: calls require_staff() (0121)
     'receive_purchase_order',
-    'receive_stock', 'receive_units',
+    'receive_stock',
+    -- writes: calls require_staff() (0160)
+    'receive_stock_transfer',
+    'receive_units',
     -- writes: calls require_staff() (0110)
     'record_drawer_movement',
     -- writes: calls require_staff() (0077)
@@ -68,10 +75,14 @@ select is(
     'resend_notification',
     -- writes: calls require_staff(), then admins only (0120)
     'save_purchase_order',
+    -- writes: call require_staff() (0159)
+    'save_stock_transfer', 'send_stock_transfer',
     -- writes: calls require_staff() (0076)
     'set_customer_active',
     -- writes: call require_staff() (0071, 0076, 0068, 0067)
     'set_demo_due', 'set_gift_card_active',
+    -- writes: calls require_staff(), then admins only (0161)
+    'set_location_active', 'set_location_reorder_point',
     -- writes: calls require_staff(), then admins only (0120)
     'set_purchase_order_status',
     -- writes: call require_staff() (0131)
