@@ -253,7 +253,7 @@ select ok(not has_function_privilege('authenticated', 'discount_each(numeric, nu
           and not has_function_privilege('authenticated', 'sale_totals(jsonb, jsonb, boolean)', 'execute'),
           'the discount helpers are internal');
 select ok(not has_function_privilege('anon', 'approve_discount(numeric)', 'execute')
-          and not has_function_privilege('anon', 'record_sale(jsonb, uuid, jsonb, text, jsonb, uuid)', 'execute')
+          and not has_function_privilege('anon', 'record_sale(jsonb, uuid, jsonb, text, jsonb, uuid, uuid)', 'execute')
           and not has_function_privilege('anon', 'quote_sale(jsonb, uuid, jsonb, uuid)', 'execute'),
           'signed-out visitors can''t approve, quote or sell');
 
