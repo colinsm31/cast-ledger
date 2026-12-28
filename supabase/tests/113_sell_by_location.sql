@@ -130,8 +130,8 @@ select is(
 select is(
   (select array_agg(proname::text order by proname) from pg_proc
     where pronamespace = 'public'::regnamespace and prosrc ~ '\mproduct_stock\M'),
-  array['report_inventory_value'],
-  'and only the all-stores inventory report reads it');
+  null,
+  'and no function reads it: the reports add up the stores (0166)');
 
 select * from finish();
 rollback;
