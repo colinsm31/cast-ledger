@@ -72,7 +72,7 @@ select is(
     'reopen_day',
     'require_staff',
     -- writes: calls require_staff() (0086)
-    'resend_notification',
+    'resend_notification', 'run_once',
     -- writes: calls require_staff(), then admins only (0120)
     'save_purchase_order',
     -- writes: call require_staff() (0159)

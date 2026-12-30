@@ -1006,6 +1006,14 @@ n=$(race "${AS_STAFF}; ${AT_MAIN}; select record_sale('[{\"product_id\":\"${PROD
 check_both "the same ticket sent twice at once" "$n" "$(psql_run -c "select count(*) || ' sale, '
   || (select count(*) from sale_lines where sale_id = '${REPEATED}') || ' line' from sales where id = '${REPEATED}'")" "1 sale, 1 line"
 
+# 50. The same stock change sent twice at once (a browser repeating it by
+#     itself): both are answered, and the stock moves once (0169).
+REPEATED=$(new_id)
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select run_once('${REPEATED}', 'receive_stock',
+  '{\"p_product_id\":\"${ADJUST_PRODUCT}\",\"p_qty\":2,\"p_unit_cost\":null,\"p_location\":null,\"p_note\":\"${REPEATED}\"}')")
+check_both "the same stock received twice at once" "$n" "$(psql_run -c "select count(*) || ' receipt of ' || trim_scale(sum(qty))
+  from inventory_txns where note = '${REPEATED}'")" "1 receipt of 2"
+
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
   echo "${failures} concurrency check(s) failed"
