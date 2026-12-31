@@ -42330,4 +42330,1834 @@ $function$;
 revoke all on function import_post_product(import_batches,jsonb,text,uuid) from public, anon, authenticated;
 
 
+-- >>> supabase/migrations/0164_reports_by_location.sql
+-- =============================================================================
+-- 0164_reports_by_location.sql — reports for one store or all (AceStock, Phase 6D)
+--
+--   Each report takes p_location_id: a store's figures, or left out (null)
+--   every store together. The screen offers "all stores together" to admins
+--   only; reports were already admin-only (decision A: other stores' figures
+--   stay readable).
+--     - report_sales_by: sales at the store (refunds at the store they were
+--       given at), and a new grouping by store.
+--     - report_price_changes: changes made at the store.
+--     - report_stringing / report_stringing_summary: jobs at the store;
+--       stringing money taken and given back at the store.
+--     - report_demos: loans made from the store; out now from it.
+--     - report_inventory_value: stock and demo frames at the store, plus
+--       stock on its way in a transfer (to the store, or anywhere for all).
+--     - report_daily_summary (QuickBooks): the store's money.
+--   Balances and catalog price history stay shop-wide. Old signatures are
+--   dropped. Re-runnable.
+-- =============================================================================
+
+-- report_sales_by (restated from 0129) ----------------------------------------------------
+drop function if exists report_sales_by(timestamptz, timestamptz, text);
+CREATE OR REPLACE FUNCTION public.report_sales_by(p_from timestamp with time zone, p_to timestamp with time zone, p_group text, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(group_key text, label text, detail text, tickets integer, qty_sold integer, sales numeric, discounts numeric, qty_returned integer, returns numeric, net_qty integer, net_sales numeric, costed_sales numeric, cost numeric, margin numeric, margin_pct numeric, uncosted_qty integer, cost_estimated boolean)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+  if p_group is null or p_group not in ('category', 'brand', 'product', 'staff', 'store') then
+    raise exception 'A sales report is by category, brand, product, staff or store, not %', coalesce(p_group, '(nothing)')
+      using errcode = '22023';
+  end if;
+
+  return query
+  with moves as (
+    -- Sold in the period. Only a line's first charge counts as items sold; a
+    -- later string change adds money, not another job.
+    select s.id as sale_id, s.user_id, s.location_id as store_id, sl.product_id,
+           case when sl.kind = 'charge' then sl.qty else 0 end as qty,
+           sl.qty * sl.unit_price as amount,
+           sl.qty * (coalesce(sl.price_before_discount, sl.unit_price) - sl.unit_price) as discount,
+           sl.qty as cost_qty, sl.unit_cost, sl.unit_cost_estimated,
+           false as is_return
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where s.sold_at >= p_from and s.sold_at < p_to
+       and sl.gift_card_id is null
+       and (p_location_id is null or s.location_id = p_location_id)
+    union all
+    -- Refunded in the period, against the line's original sale; at the store
+    -- it was given at (0164).
+    select s.id, s.user_id, r.location_id, sl.product_id,
+           case when rl.kind = 'return' and sl.kind = 'charge' then rl.qty else 0 end,
+           rl.qty * rl.unit_price,
+           0::numeric,
+           -rl.qty, sl.unit_cost, sl.unit_cost_estimated,
+           true
+      from refund_lines rl
+      join refunds r on r.id = rl.refund_id
+      join sale_lines sl on sl.id = rl.sale_line_id
+      join sales s on s.id = sl.sale_id
+     where r.refunded_at >= p_from and r.refunded_at < p_to
+       and sl.gift_card_id is null
+       and (p_location_id is null or r.location_id = p_location_id)
+  ),
+  keyed as (
+    select m.*,
+           case
+             when p_group = 'staff'   then coalesce(m.user_id::text, '')
+             when p_group = 'store'   then m.store_id::text
+             when m.product_id is null then 'stringing'
+             when p_group = 'category' then p.category_id::text
+             when p_group = 'brand'    then coalesce(nullif(trim(p.brand), ''), '')
+             else p.id::text
+           end as k,
+           case
+             when p_group = 'staff'   then coalesce(pr.email, '(not recorded)')
+             when p_group = 'store'   then loc.name
+             when m.product_id is null then 'Stringing'
+             when p_group = 'category' then c.name
+             when p_group = 'brand'    then coalesce(nullif(trim(p.brand), ''), '(no brand)')
+             else trim(coalesce(p.brand, '') || ' ' || p.name)
+           end as lbl,
+           case
+             when p_group = 'product' and m.product_id is not null then c.name
+           end as dtl
+      from moves m
+      left join products p   on p.id = m.product_id
+      left join categories c on c.id = p.category_id
+      left join profiles pr  on pr.id = m.user_id
+      left join locations loc on loc.id = m.store_id
+  ),
+  grouped as (
+    select k, min(lbl) as lbl, min(dtl) as dtl,
+           count(distinct sale_id) filter (where not is_return)::int                 as tickets,
+           coalesce(sum(qty) filter (where not is_return), 0)::int                   as qty_sold,
+           coalesce(sum(amount) filter (where not is_return), 0)                     as sales,
+           coalesce(sum(discount), 0)                                                as discounts,
+           coalesce(sum(qty) filter (where is_return), 0)::int                       as qty_returned,
+           coalesce(sum(amount) filter (where is_return), 0)                         as returns,
+           coalesce(sum(case when is_return then -amount else amount end)
+                    filter (where unit_cost is not null), 0)                         as costed_sales,
+           coalesce(sum(cost_qty * unit_cost), 0)                                    as cost,
+           count(*) filter (where unit_cost is not null) > 0                         as has_cost,
+           coalesce(sum(cost_qty) filter (where product_id is not null and unit_cost is null), 0)::int
+                                                                                     as uncosted_qty,
+           coalesce(bool_or(unit_cost_estimated), false)                             as cost_estimated
+      from keyed
+     group by k
+  )
+  select g.k, g.lbl, g.dtl, g.tickets, g.qty_sold, g.sales, g.discounts, g.qty_returned, g.returns,
+         g.qty_sold - g.qty_returned,
+         g.sales - g.returns,
+         g.costed_sales,
+         g.cost,
+         case when g.has_cost then g.costed_sales - g.cost end,
+         case when g.has_cost and g.costed_sales <> 0
+              then round(100 * (g.costed_sales - g.cost) / g.costed_sales, 1) end,
+         g.uncosted_qty,
+         g.cost_estimated
+    from grouped g
+   order by g.sales - g.returns desc, g.lbl, g.k;
+end;
+$function$;
+revoke all on function report_sales_by(timestamptz, timestamptz, text, uuid) from public, anon;
+grant execute on function report_sales_by(timestamptz, timestamptz, text, uuid) to authenticated;
+
+-- report_price_changes -------------------------------------------------------------------
+drop function if exists report_price_changes(timestamptz, timestamptz);
+CREATE OR REPLACE FUNCTION public.report_price_changes(p_from timestamp with time zone, p_to timestamp with time zone, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(kind text, sold_at timestamp with time zone, sale_id uuid, made_by text, approved_by text, item text, qty integer, from_price numeric, to_price numeric, amount numeric, reason text)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  with lines as (
+    select s.id as sid, s.sold_at as at, s.ticket_discount_reason,
+           coalesce(maker.email, '(not recorded)') as maker,
+           approver.email as approver,
+           sl.id as line_id, sl.qty as n, sl.unit_price, sl.list_price, sl.price_reason, sl.discount_reason,
+           coalesce(sl.price_before_discount, sl.unit_price) as before_discount,
+           coalesce(sl.line_discount_each, 0) as line_each,
+           coalesce(sl.ticket_discount_each, 0) as ticket_each,
+           case
+             when sl.product_id is not null then trim(coalesce(p.brand, '') || ' ' || p.name)
+             when sl.string_job_id is not null then 'Stringing'
+             else 'Gift card'
+           end as item_name
+      from sales s
+      join sale_lines sl on sl.sale_id = s.id
+      left join products p on p.id = sl.product_id
+      left join profiles maker on maker.id = s.user_id
+      left join profiles approver on approver.id = s.discount_approved_by
+     where s.sold_at >= p_from and s.sold_at < p_to
+       and (p_location_id is null or s.location_id = p_location_id)
+  ),
+  changes as (
+    select 'price_change'::text as k, 1 as ord, l.*, l.list_price as was, l.before_discount as now_price,
+           l.price_reason as why, null::text as ok_by
+      from lines l
+     where l.list_price is not null and l.before_discount <> l.list_price
+    union all
+    select 'line_discount', 2, l.*, l.before_discount, l.before_discount - l.line_each,
+           l.discount_reason, l.approver
+      from lines l
+     where l.line_each > 0
+    union all
+    select 'ticket_discount', 3, l.*, l.before_discount - l.line_each, l.unit_price,
+           l.ticket_discount_reason, l.approver
+      from lines l
+     where l.ticket_each > 0
+  )
+  select x.k, x.at, x.sid, x.maker, x.ok_by, x.item_name, x.n, x.was, x.now_price, x.taken, x.why
+    from (
+      select c.k, c.at, c.sid, c.maker, c.ok_by, c.item_name, c.n, c.was, c.now_price,
+             c.n * (c.was - c.now_price) as taken,
+             coalesce(nullif(trim(c.why), ''), '(none)') as why,
+             c.line_id, c.ord
+        from changes c
+      union all
+      -- A refund paid back a different way than the sale was paid (0104): no
+      -- amount taken off, but who did it and when are on record.
+      select 'payment_type_change', r.refunded_at, r.sale_id,
+             coalesce(refunder.email, '(not recorded)'), null::text,
+             'Refund paid by ' || array_to_string(array(
+               select case m when 'credit' then 'card' when 'store_credit' then 'store credit'
+                             when 'gift_card' then 'gift card' else m end
+                 from unnest(r.method_changed_to) m), ', '),
+             null::integer, null::numeric, null::numeric, null::numeric,
+             coalesce(nullif(trim(r.method_change_reason), ''), '(none)'),
+             null::uuid, 4
+        from refunds r
+        left join profiles refunder on refunder.id = r.user_id
+       where r.method_changed_to is not null
+         and r.refunded_at >= p_from and r.refunded_at < p_to
+         and (p_location_id is null or r.location_id = p_location_id)
+    ) x
+   order by x.at, x.sid, x.item_name, x.line_id nulls last, x.ord;
+end;
+$function$;
+revoke all on function report_price_changes(timestamptz, timestamptz, uuid) from public, anon;
+grant execute on function report_price_changes(timestamptz, timestamptz, uuid) to authenticated;
+
+-- report_stringing ----------------------------------------------------------------------
+drop function if exists report_stringing(timestamptz, timestamptz);
+CREATE OR REPLACE FUNCTION public.report_stringing(p_from timestamp with time zone, p_to timestamp with time zone, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(stringer text, jobs_completed integer, rush integer, customer_supplied integer, on_time integer, late integer, avg_hours numeric)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  select coalesce(nullif(trim(j.strung_by), ''), '(not recorded)') as who,
+         count(*)::int,
+         count(*) filter (where j.is_rush)::int,
+         count(*) filter (where j.main_customer_supplied or j.cross_customer_supplied)::int,
+         count(*) filter (where j.promised_at is not null and j.completed_at <= j.promised_at)::int,
+         count(*) filter (where j.promised_at is not null and j.completed_at > j.promised_at)::int,
+         round((avg(extract(epoch from (j.completed_at - j.entered_at))) / 3600)::numeric, 1)
+    from string_jobs j
+   where j.completed_at >= p_from and j.completed_at < p_to
+     and (p_location_id is null or j.location_id = p_location_id)
+   group by 1
+   order by 2 desc, 1;
+end;
+$function$;
+revoke all on function report_stringing(timestamptz, timestamptz, uuid) from public, anon;
+grant execute on function report_stringing(timestamptz, timestamptz, uuid) to authenticated;
+
+-- report_stringing_summary (restated from 0134) ------------------------------------------
+drop function if exists report_stringing_summary(timestamptz, timestamptz);
+CREATE OR REPLACE FUNCTION public.report_stringing_summary(p_from timestamp with time zone, p_to timestamp with time zone, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(jobs_entered integer, rush_entered integer, jobs_completed integer, jobs_delivered integer, jobs_cancelled integer, jobs_waiting integer, revenue numeric, strings_revenue numeric, labor_revenue numeric, refunds numeric, net_revenue numeric)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  with charge_lines as (
+    -- Each stringing line sold in any period, with the strings part saved on
+    -- the line when it was rung (0117).
+    select sl.id, s.sold_at, s.location_id, sl.qty * sl.unit_price as amount, coalesce(sl.strings_amount, 0) as strings_part
+      from sale_lines sl
+      join sales s on s.id = sl.sale_id
+     where sl.string_job_id is not null
+  ),
+  charges as (
+    select amount, strings_part from charge_lines
+     where sold_at >= p_from and sold_at < p_to
+       and (p_location_id is null or location_id = p_location_id)
+  ),
+  given_back as (
+    -- Each refund of a stringing line, walked in order per line (0134): a
+    -- string change's give-back is strings, up to the strings still on the
+    -- line; any other refund splits in the proportion of what's still on it.
+    -- So a $48 job of $30 strings + $18 labour, $10 given back and then
+    -- returned for $38, is $20 strings + $18 labour back (0128); returned for
+    -- $38 first, a later $10 give-back is the $6.25 of strings left plus
+    -- $3.75 labour, never more strings than the line had.
+    with recursive in_period as (
+      select distinct rl.sale_line_id
+        from refund_lines rl join refunds r on r.id = rl.refund_id
+       where r.refunded_at >= p_from and r.refunded_at < p_to
+    ),
+    ordered as (
+      select rl.id, rl.sale_line_id, rl.kind, rl.qty * rl.unit_price as amount, r.refunded_at, r.location_id,
+             row_number() over (partition by rl.sale_line_id order by r.refunded_at, r.id, rl.id) as step
+        from refund_lines rl
+        join refunds r on r.id = rl.refund_id
+       where rl.sale_line_id in (select sale_line_id from in_period)
+    ),
+    walk as (
+      select o.sale_line_id, o.step, o.refunded_at, o.location_id, o.amount, s.strings_part,
+             c.strings_part - s.strings_part as strings_left, c.amount - o.amount as amount_left
+        from ordered o
+        join charge_lines c on c.id = o.sale_line_id
+        cross join lateral (select case
+                                     when o.kind = 'string_change' then least(o.amount, greatest(c.strings_part, 0))
+                                     when c.amount <= 0 then 0
+                                     else round(o.amount * greatest(c.strings_part, 0) / c.amount, 2)
+                                   end as strings_part) s
+       where o.step = 1
+      union all
+      select o.sale_line_id, o.step, o.refunded_at, o.location_id, o.amount, s.strings_part,
+             w.strings_left - s.strings_part, w.amount_left - o.amount
+        from walk w
+        join ordered o on o.sale_line_id = w.sale_line_id and o.step = w.step + 1
+        cross join lateral (select case
+                                     when o.kind = 'string_change' then least(o.amount, greatest(w.strings_left, 0))
+                                     when w.amount_left <= 0 then 0
+                                     else round(o.amount * greatest(w.strings_left, 0) / w.amount_left, 2)
+                                   end as strings_part) s
+    )
+    -- Every refund of the line is walked (the split depends on them all);
+    -- only those given at the store count (0164).
+    select amount, strings_part from walk
+     where refunded_at >= p_from and refunded_at < p_to
+       and (p_location_id is null or location_id = p_location_id)
+  ),
+  totals as (
+    select coalesce((select sum(amount) from charges), 0)                                        as rev,
+           coalesce((select sum(strings_part) from charges), 0)
+             - coalesce((select sum(strings_part) from given_back), 0)                           as strings_rev,
+           coalesce((select sum(amount) from given_back), 0)                                     as back
+  )
+  select
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to and (p_location_id is null or j.location_id = p_location_id))::int,
+    (select count(*) from string_jobs j where j.entered_at >= p_from and j.entered_at < p_to and (p_location_id is null or j.location_id = p_location_id) and j.is_rush)::int,
+    (select count(*) from string_jobs j where j.completed_at >= p_from and j.completed_at < p_to and (p_location_id is null or j.location_id = p_location_id))::int,
+    (select count(*) from string_jobs j where j.delivered_at >= p_from and j.delivered_at < p_to and (p_location_id is null or j.location_id = p_location_id))::int,
+    (select count(*) from string_jobs j where j.cancelled_at >= p_from and j.cancelled_at < p_to and (p_location_id is null or j.location_id = p_location_id))::int,
+    (select count(*) from string_jobs j where j.status = 'entered'
+                                                and (p_location_id is null or j.location_id = p_location_id))::int,
+    t.rev,
+    t.strings_rev,
+    t.rev - t.back - t.strings_rev,
+    t.back,
+    t.rev - t.back
+  from totals t;
+end;
+$function$;
+revoke all on function report_stringing_summary(timestamptz, timestamptz, uuid) from public, anon;
+grant execute on function report_stringing_summary(timestamptz, timestamptz, uuid) to authenticated;
+
+-- report_demos ---------------------------------------------------------------------------
+drop function if exists report_demos(timestamptz, timestamptz);
+CREATE OR REPLACE FUNCTION public.report_demos(p_from timestamp with time zone, p_to timestamp with time zone, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(product_id uuid, racquet text, loans integer, led_to_sale integer, conversion_pct numeric, returned integer, retired integer, avg_days_out numeric, out_now integer, overdue_now integer)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+
+  return query
+  with loans as (
+    select u.product_id as pid, l.*
+      from demo_loans l
+      join product_units u on u.id = l.product_unit_id
+     where p_location_id is null or l.location_id = p_location_id
+  ),
+  by_model as (
+    select pid,
+           count(*) filter (where out_at >= p_from and out_at < p_to)::int                         as lent,
+           count(*) filter (where out_at >= p_from and out_at < p_to and sale_id is not null)::int as sold,
+           count(*) filter (where back_at >= p_from and back_at < p_to)::int                       as back,
+           count(*) filter (where back_at >= p_from and back_at < p_to and back_status = 'retired')::int
+                                                                                                   as gone,
+           avg(extract(epoch from (back_at - out_at)) / 86400)
+             filter (where back_at >= p_from and back_at < p_to)                                   as days,
+           count(*) filter (where back_at is null)::int                                            as open,
+           count(*) filter (where back_at is null and due_back_at < now())::int                    as late
+      from loans
+     group by pid
+  )
+  select b.pid,
+         trim(coalesce(p.brand, '') || ' ' || p.name),
+         b.lent,
+         b.sold,
+         case when b.lent > 0 then round(100.0 * b.sold / b.lent, 1) end,
+         b.back,
+         b.gone,
+         round(b.days::numeric, 1),
+         b.open,
+         b.late
+    from by_model b
+    join products p on p.id = b.pid
+   where b.lent + b.back + b.open > 0
+   order by b.lent desc, b.open desc, 2, 1;
+end;
+$function$;
+revoke all on function report_demos(timestamptz, timestamptz, uuid) from public, anon;
+grant execute on function report_demos(timestamptz, timestamptz, uuid) to authenticated;
+
+-- report_inventory_value: a store's stock, plus stock on its way --------------------------
+drop function if exists report_inventory_value();
+CREATE OR REPLACE FUNCTION public.report_inventory_value(p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(product_id uuid, product text, category text, brand text, is_serialized boolean, on_hand numeric, cost numeric, sell_price numeric, value_at_cost numeric, retail_value numeric, demo_frames integer, demo_value_at_cost numeric, on_the_way numeric, on_the_way_value_at_cost numeric)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+
+  return query
+  with stock as (
+    -- The store's stock, or every store's together.
+    select ps.product_id as pid, ps.on_hand as qty
+      from product_stock ps
+     where p_location_id is null
+    union all
+    select ls.product_id, ls.on_hand
+      from location_stock ls
+     where ls.location_id = p_location_id
+  ),
+  demo as (
+    select u.product_id as pid, count(*)::int as frames
+      from product_units u
+     where u.status in ('demo', 'assigned')
+       and (p_location_id is null or u.location_id = p_location_id)
+     group by u.product_id
+  ),
+  moving as (
+    -- Sent and not yet received: out of the sending store's stock, not yet
+    -- in the receiving store's (0159). Counted at the store it's going to.
+    select w.product_id as pid, sum(w.qty) as qty
+      from stock_on_the_way w
+     where p_location_id is null or w.location_id = p_location_id
+     group by w.product_id
+  )
+  select p.id,
+         trim(coalesce(p.brand, '') || ' ' || p.name),
+         c.name,
+         nullif(trim(p.brand), ''),
+         p.is_serialized,
+         coalesce(st.qty, 0),
+         p.cost,
+         p.sell_price,
+         greatest(coalesce(st.qty, 0), 0) * p.cost,
+         greatest(coalesce(st.qty, 0), 0) * p.sell_price,
+         coalesce(d.frames, 0),
+         case when d.frames is not null then d.frames * p.cost end,
+         coalesce(m.qty, 0),
+         case when m.qty is not null then m.qty * p.cost end
+    from products p
+    left join stock st on st.pid = p.id
+    left join categories c on c.id = p.category_id
+    left join demo d on d.pid = p.id
+    left join moving m on m.pid = p.id
+   where coalesce(st.qty, 0) <> 0 or d.frames is not null or m.qty is not null
+   order by c.sort_order nulls last, c.name, nullif(trim(p.brand), '') nulls last, p.name, p.id;
+end;
+$function$;
+revoke all on function report_inventory_value(uuid) from public, anon;
+grant execute on function report_inventory_value(uuid) to authenticated;
+
+-- report_daily_summary (QuickBooks) -------------------------------------------------------
+drop function if exists report_daily_summary(timestamptz, timestamptz, text);
+CREATE OR REPLACE FUNCTION public.report_daily_summary(p_from timestamp with time zone, p_to timestamp with time zone, p_time_zone text, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(day date, line_no integer, account text, debit numeric, credit numeric, memo text)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+declare
+  v settings%rowtype;
+begin
+  perform require_admin();
+  perform require_report_range(p_from, p_to);
+  if p_time_zone is null or not exists (select 1 from pg_timezone_names where name = p_time_zone) then
+    raise exception 'Unknown time zone: %', coalesce(p_time_zone, '(none)')
+      using errcode = '22023';
+  end if;
+  select * into v from settings where id;
+
+  return query
+  with amounts as (
+    select a.d, a.what, a.amt from daily_money_amounts(p_from, p_to, p_time_zone, p_location_id) a
+  ),
+  named as (
+    select a.d,
+           case a.what
+             when 'cash'           then v.qb_cash_account
+             when 'credit'         then v.qb_card_account
+             when 'check'          then v.qb_check_account
+             when 'gift_card'      then v.qb_gift_card_account
+             when 'gift_card_sold' then v.qb_gift_card_account
+             when 'store_credit'   then v.qb_store_credit_account
+             when 'tax'            then v.qb_sales_tax_account
+             when 'stringing'      then v.qb_stringing_account
+             else v.qb_sales_account
+           end as acct,
+           case a.what
+             when 'cash'           then 'Cash'
+             when 'credit'         then 'Card'
+             when 'check'          then 'Checks'
+             when 'gift_card'      then 'Paid by gift card'
+             when 'gift_card_sold' then 'Gift cards sold'
+             when 'store_credit'   then 'Paid by store credit'
+             when 'tax'            then 'Sales tax'
+             when 'stringing'      then 'Stringing'
+             else 'Sales: ' || substr(a.what, 7)
+           end as note,
+           case a.what
+             when 'cash' then 1 when 'credit' then 2 when 'check' then 3
+             when 'gift_card' then 4 when 'store_credit' then 5
+             when 'stringing' then 7 when 'gift_card_sold' then 8 when 'tax' then 9
+             else 6
+           end as ord,
+           a.amt
+      from amounts a
+  ),
+  summed as (
+    select n.d, n.acct, n.note, min(n.ord) as ord, sum(n.amt) as total
+      from named n
+     group by n.d, n.acct, n.note
+    having sum(n.amt) <> 0
+  )
+  select x.d,
+         (row_number() over (partition by x.d order by x.ord, x.note))::int,
+         x.acct,
+         case when x.total > 0 then x.total end,
+         case when x.total < 0 then -x.total end,
+         x.note
+    from summed x
+   order by x.d, 2;
+end;
+$function$;
+revoke all on function report_daily_summary(timestamptz, timestamptz, text, uuid) from public, anon;
+grant execute on function report_daily_summary(timestamptz, timestamptz, text, uuid) to authenticated;
+
+-- >>> supabase/migrations/0165_open_and_close_locations.sql
+-- =============================================================================
+-- 0165_open_and_close_locations.sql — adding, changing and closing stores
+-- (AceStock, Phase 6D)
+--
+--   1. Admins add stores and change a store's name, address, tax rate and
+--      whether products' own reorder points apply there.
+--   2. set_location_active() opens or closes a store. A store closes only
+--      once nothing is left there: stock, frames (demos included), demos out,
+--      an open drawer, an open stock count, transfers, string jobs waiting or
+--      ready, open purchase orders, held tickets. The last store in use can't
+--      close. The checks run under a short lock on the tables that add to a
+--      store, so nothing slips in while it closes.
+--   3. Nothing new is recorded at a closed store (refuse_closed_location).
+--   4. Review carry-over (0154, 0155):
+--      - hold_ticket only re-holds this store's ticket, and staff can change
+--        or delete only their store's held tickets.
+--      - move_string_job locks the strings before the job, as a sale does,
+--        and every move is recorded with who and when (string_job_moves).
+--      - A job keeps strings it already holds when they've been retired, so a
+--        waiting job can still move or have its tension changed.
+--      - The job status page says "plus tax" whenever the store the customer
+--        pays at could add it: payment is taxed where it's taken.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Adding and changing stores --------------------------------------------------------------
+grant insert (name, address, tax_rate, uses_shop_reorder_points),
+      update (name, address, tax_rate, uses_shop_reorder_points) on locations to authenticated;
+drop policy if exists locations_admin_insert on locations;
+create policy locations_admin_insert on locations for insert to authenticated
+  with check (is_admin() and is_active);
+drop policy if exists locations_admin_update on locations;
+create policy locations_admin_update on locations for update to authenticated
+  using (is_admin()) with check (is_admin());
+
+-- 2. Closing a store -------------------------------------------------------------------------
+-- "1 frame" / "3 frames". Internal.
+create or replace function count_phrase(p_count bigint, p_one text, p_many text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select case when p_count = 1 then '1 ' || p_one else p_count || ' ' || p_many end;
+$$;
+revoke all on function count_phrase(bigint, text, text) from public, anon, authenticated;
+
+-- What's still at a store, each as a phrase; empty when it can close. Internal.
+create or replace function location_close_blockers(p_location_id uuid)
+returns text[]
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select array_remove(array[
+    (select count_phrase(count(*), 'product in stock', 'products in stock')
+       from location_stock ls join products p on p.id = ls.product_id
+      where ls.location_id = p_location_id and not p.is_serialized and ls.on_hand <> 0 having count(*) > 0),
+    (select count_phrase(count(*), 'frame', 'frames') from product_units
+      where location_id = p_location_id and status in ('in_stock', 'demo', 'assigned') having count(*) > 0),
+    (select count_phrase(count(*), 'demo out', 'demos out') from demo_loans
+      where location_id = p_location_id and back_at is null having count(*) > 0),
+    (select count_phrase(count(*), 'open drawer', 'open drawers')
+       from drawer_sessions s join drawers d on d.id = s.drawer_id
+      where d.location_id = p_location_id and s.closed_at is null having count(*) > 0),
+    (select 'an open stock count' from stock_counts
+      where location_id = p_location_id and status = 'open' limit 1),
+    (select count_phrase(count(*), 'transfer', 'transfers') from stock_transfers
+      where p_location_id in (from_location_id, to_location_id) and status in ('draft', 'sent') having count(*) > 0),
+    (select count_phrase(count(*), 'string job', 'string jobs') from string_jobs
+      where location_id = p_location_id and status in ('entered', 'complete') having count(*) > 0),
+    (select count_phrase(count(*), 'open purchase order', 'open purchase orders') from purchase_orders
+      where location_id = p_location_id and status in ('draft', 'sent') having count(*) > 0),
+    (select count_phrase(count(*), 'held ticket', 'held tickets') from held_tickets
+      where location_id = p_location_id and expires_at > now() having count(*) > 0)
+  ], null);
+$$;
+revoke all on function location_close_blockers(uuid) from public, anon, authenticated;
+
+create or replace function set_location_active(p_location_id uuid, p_active boolean)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store    locations%rowtype;
+  v_blockers text[];
+begin
+  perform require_admin();
+  if p_active is null then
+    raise exception 'Say whether the store opens or closes' using errcode = '22023';
+  end if;
+  select * into v_store from locations where id = p_location_id for update;
+  if not found then
+    raise exception 'Unknown store %', p_location_id using errcode = '22023';
+  end if;
+  if v_store.is_active = p_active then
+    return;
+  end if;
+
+  if not p_active then
+    if not exists (select 1 from locations where is_active and id <> p_location_id) then
+      raise exception '% is the only store in use, so it can''t close', v_store.name using errcode = '22023';
+    end if;
+    -- Wait for anything adding to a store to finish, and hold off new ones
+    -- until this commits; they then find the store closed.
+    lock table inventory_txns, product_units, demo_loans, drawer_sessions, stock_counts, stock_transfers,
+               string_jobs, purchase_orders, held_tickets in share mode;
+    v_blockers := location_close_blockers(p_location_id);
+    if cardinality(v_blockers) > 0 then
+      raise exception '% can''t close yet: %. Move, finish or cancel them first', v_store.name, array_to_string(v_blockers, ', ')
+        using errcode = '22023';
+    end if;
+  end if;
+
+  update locations set is_active = p_active where id = p_location_id;
+end;
+$$;
+revoke all on function set_location_active(uuid, boolean) from public, anon;
+grant execute on function set_location_active(uuid, boolean) to authenticated;
+comment on function set_location_active(uuid, boolean) is
+  'Open or close a store; a store closes only once nothing is left there (0165)';
+
+-- 3. Nothing new at a closed store -----------------------------------------------------------
+-- The trigger's arguments name the store columns to check. A row that keeps
+-- its store on an update is left alone. Internal.
+create or replace function refuse_closed_location()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_column text;
+  v_id     uuid;
+  v_name   text;
+begin
+  foreach v_column in array tg_argv loop
+    v_id := (to_jsonb(new) ->> v_column)::uuid;
+    continue when v_id is null
+               or (tg_op = 'UPDATE' and v_id is not distinct from (to_jsonb(old) ->> v_column)::uuid);
+    select name into v_name from locations where id = v_id and not is_active;
+    if found then
+      raise exception '% is closed, so nothing new can be recorded there', v_name using errcode = '22023';
+    end if;
+  end loop;
+  return new;
+end;
+$$;
+revoke all on function refuse_closed_location() from public, anon, authenticated;
+
+do $$
+declare
+  v_table record;
+begin
+  for v_table in
+    select * from (values
+      ('inventory_txns', 'location_id'), ('product_units', 'location_id'), ('sales', 'location_id'),
+      ('refunds', 'location_id'), ('demo_loans', 'location_id'), ('drawers', 'location_id'),
+      ('stock_counts', 'location_id'), ('stock_transfers', 'from_location_id, to_location_id'),
+      ('string_jobs', 'location_id'), ('purchase_orders', 'location_id'), ('held_tickets', 'location_id'),
+      ('po_receipts', 'location_id'), ('gift_card_txns', 'location_id'), ('store_credit_txns', 'location_id')
+    ) t (name, columns)
+  loop
+    execute format('drop trigger if exists trg_refuse_closed_location on %I', v_table.name);
+    execute format('create trigger trg_refuse_closed_location before insert or update of %s on %I '
+                   'for each row execute function refuse_closed_location(%s)',
+                   v_table.columns, v_table.name,
+                   (select string_agg(quote_literal(btrim(c)), ', ') from unnest(string_to_array(v_table.columns, ',')) c));
+  end loop;
+end;
+$$;
+
+-- 4. Review carry-over -------------------------------------------------------------------------
+-- Held tickets stay with their store.
+
+CREATE OR REPLACE FUNCTION public.hold_ticket(p_name text, p_customer_id uuid, p_ticket jsonb, p_id uuid DEFAULT NULL::uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_hours   integer;
+  v_id      uuid;
+  v_expires timestamptz;
+begin
+  perform require_staff();
+  if nullif(trim(p_name), '') is null then
+    raise exception 'Give the held ticket a name';
+  end if;
+  if char_length(trim(p_name)) > 60 then
+    raise exception 'A held ticket''s name can be at most 60 characters';
+  end if;
+  if jsonb_typeof(p_ticket->'lines') is distinct from 'array' or jsonb_array_length(p_ticket->'lines') = 0 then
+    raise exception 'There''s nothing on the ticket to hold';
+  end if;
+
+  delete from held_tickets where expires_at <= now();
+  select held_ticket_hours into v_hours from settings where id = true;
+  v_expires := now() + make_interval(hours => coalesce(v_hours, 72));
+
+  if p_id is not null then
+    update held_tickets
+       set name = trim(p_name), customer_id = p_customer_id, ticket = p_ticket, held_at = now(), expires_at = v_expires
+     where id = p_id and location_id = current_location_id()
+    returning id into v_id;
+    if v_id is null then
+      raise exception 'That held ticket was recalled at another register or has expired';
+    end if;
+    return v_id;
+  end if;
+
+  insert into held_tickets (name, customer_id, ticket, expires_at)
+  values (trim(p_name), p_customer_id, p_ticket, v_expires)
+  returning id into v_id;
+  return v_id;
+end;
+$function$;
+
+drop policy if exists held_tickets_staff_update on held_tickets;
+create policy held_tickets_staff_update on held_tickets for update to authenticated
+  using (is_staff() and location_id = current_location_id())
+  with check (is_staff() and location_id = current_location_id());
+drop policy if exists held_tickets_staff_delete on held_tickets;
+create policy held_tickets_staff_delete on held_tickets for delete to authenticated
+  using (is_staff() and location_id = current_location_id());
+
+-- Who moved a job, from where to where, and when.
+create table if not exists string_job_moves (
+  id               uuid primary key default gen_random_uuid(),
+  string_job_id    uuid not null references string_jobs (id) on delete cascade,
+  from_location_id uuid not null references locations (id),
+  to_location_id   uuid not null references locations (id),
+  moved_by         uuid default auth.uid() references profiles (id),
+  moved_at         timestamptz not null default now()
+);
+comment on table string_job_moves is 'Each move of a string job to another store (0165)';
+create index if not exists idx_string_job_moves_job on string_job_moves (string_job_id, moved_at);
+alter table string_job_moves enable row level security;
+drop policy if exists string_job_moves_staff_select on string_job_moves;
+create policy string_job_moves_staff_select on string_job_moves for select to authenticated using (is_staff());
+revoke all on string_job_moves from anon, authenticated;
+grant select on string_job_moves to authenticated;
+drop trigger if exists trg_enforce_staff_writer on string_job_moves;
+create trigger trg_enforce_staff_writer before insert or update or delete on string_job_moves
+  for each statement execute function enforce_staff_writer();
+
+create or replace function move_string_job(p_job_id uuid, p_location_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_job   string_jobs%rowtype;
+  v_main  uuid;
+  v_cross uuid;
+begin
+  perform require_staff();
+  if not exists (select 1 from locations where id = p_location_id and is_active) then
+    raise exception 'Choose a store that''s in use' using errcode = '22023';
+  end if;
+  select main_product_id, cross_product_id into v_main, v_cross from string_jobs where id = p_job_id;
+  if not found then
+    raise exception 'Unknown string job %', p_job_id;
+  end if;
+  -- Strings first, in id order, then the job, as a sale and completing a job
+  -- take them, so neither waits on the other in a circle.
+  perform 1 from products where id in (v_main, v_cross) order by id for no key update;
+  select * into v_job from string_jobs where id = p_job_id for update;
+  if (v_job.main_product_id, v_job.cross_product_id) is distinct from (v_main, v_cross) then
+    raise exception 'The job''s strings changed while it was being moved; try again' using errcode = '40001';
+  end if;
+  if v_job.status <> 'entered' then
+    raise exception 'Only a job that hasn''t been strung yet can move to another store (this one is %)', v_job.status
+      using errcode = '22023';
+  end if;
+  if v_job.location_id = p_location_id then
+    return;
+  end if;
+  update string_jobs set location_id = p_location_id where id = p_job_id;
+  insert into string_job_moves (string_job_id, from_location_id, to_location_id)
+  values (p_job_id, v_job.location_id, p_location_id);
+end;
+$$;
+revoke all on function move_string_job(uuid, uuid) from public, anon;
+grant execute on function move_string_job(uuid, uuid) to authenticated;
+
+-- A job keeps a string it already holds, even once the string is retired.
+
+CREATE OR REPLACE FUNCTION public.string_job_side(p_product_id uuid, p_job_id uuid, p_check_available boolean, p_side text, p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(brand text, name text, specs jsonb)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_product   products%rowtype;
+  v_category  text;
+  v_label     text;
+  v_missing   text;
+  v_on_hand   numeric;
+  v_committed integer;
+  v_location  uuid;
+begin
+  perform require_staff();
+
+  select p.* into v_product from products p where p.id = p_product_id for no key update;
+  if not found then
+    raise exception 'Unknown string %', p_product_id;
+  end if;
+  select c.name into v_category from categories c where c.id = v_product.category_id;
+  v_label := trim(coalesce(v_product.brand || ' ', '') || v_product.name);
+
+  if v_category is distinct from 'Strings' then
+    raise exception 'The % (%) isn''t a string', p_side, v_label;
+  end if;
+  if not v_product.is_active
+     and not exists (select 1 from string_jobs j where j.id = p_job_id and p_product_id in (j.main_product_id, j.cross_product_id)) then
+    raise exception '% is no longer active, so it can''t be used for a string job', v_label;
+  end if;
+
+  -- Every string attribute (color, gauge, …) must be set on the catalog string.
+  select string_agg(a.name, ', ' order by a.sort_order) into v_missing
+    from attribute_defs a
+    join categories c on c.id = a.category_id and c.name = 'Strings'
+   where coalesce(v_product.attributes->>a.name, '') = '';
+  if v_missing is not null then
+    raise exception '% has no % set in the catalog', v_label, v_missing;
+  end if;
+
+  select coalesce(jsonb_object_agg(a.name, v_product.attributes->a.name), '{}'::jsonb) into specs
+    from attribute_defs a
+    join categories c on c.id = a.category_id and c.name = 'Strings';
+
+  if p_check_available and coalesce((select block_oversell from settings where id), false) then
+    v_location := coalesce(p_location_id, current_location_id());
+    select coalesce(sum(t.qty), 0) into v_on_hand from inventory_txns t
+     where t.product_id = p_product_id and t.location_id = v_location;
+    select count(*) into v_committed
+      from string_jobs j
+     where j.status = 'entered'
+       and j.location_id = v_location
+       and j.id is distinct from p_job_id
+       and (j.main_product_id = p_product_id or j.cross_product_id = p_product_id);
+    if v_on_hand - v_committed < 1 then
+      raise exception '% (%) has none available%', v_label,
+        (select string_agg(value, ' ' order by key) from jsonb_each_text(specs)),
+        -- Which store only matters once there's more than one.
+        case when (select count(*) from locations where is_active) > 1
+             then ' at ' || (select l.name from locations l where l.id = v_location) else '' end;
+    end if;
+  end if;
+
+  brand := v_product.brand;
+  name  := v_product.name;
+  return next;
+end;
+$function$;
+
+-- The status page: "plus tax" if the store the customer pays at could add it.
+
+CREATE OR REPLACE FUNCTION public.job_status_for_link(p_token text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_job      string_jobs%rowtype;
+  v_customer customers%rowtype;
+  v_racket   customer_rackets%rowtype;
+  v_settings settings%rowtype;
+  v_closed   timestamptz;
+  v_open     boolean;
+  v_group_cut numeric;
+  v_balance  numeric;
+begin
+  if p_token is null or p_token !~ '^[A-Za-z0-9_-]{22}$' then
+    return null;
+  end if;
+  select * into v_settings from settings where id;
+  if nullif(btrim(v_settings.status_link_base_url), '') is null then
+    return null;
+  end if;
+  select * into v_job from string_jobs where status_token = p_token;
+  if not found then
+    return null;
+  end if;
+  v_closed := case v_job.status
+                when 'delivered' then v_job.delivered_at
+                -- Not updated_at: any later edit would keep the link alive (0139).
+                when 'cancelled' then coalesce(v_job.cancelled_at, v_job.refunded_at, v_job.entered_at)
+              end;
+  if v_closed is not null and v_closed < now() - make_interval(days => v_settings.status_link_days) then
+    return null;
+  end if;
+  select * into v_racket from customer_rackets where id = v_job.customer_racket_id;
+  select * into v_customer from customers where id = v_racket.customer_id;
+  v_open := v_job.status <> 'cancelled' and v_job.paid_sale_id is null;
+  -- What's owed at the customer's best group labour price (0139), as the
+  -- register would charge it.
+  select max(greatest(0, coalesce(v_job.labor_price, 0) - g.stringing_labor_price)) into v_group_cut
+    from customer_group_members m join customer_groups g on g.id = m.group_id
+   where m.customer_id = v_customer.id and g.is_active and g.stringing_labor_price is not null;
+  v_balance := case when v_open then greatest(0, coalesce(v_job.price, 0) - least(coalesce(v_job.price, 0), coalesce(v_group_cut, 0)))
+                    else 0 end;
+
+  return jsonb_build_object(
+    'shop_name',     coalesce(nullif(btrim(v_settings.shop_name), ''), 'the shop'),
+    'shop_address',  nullif(btrim(location_address(v_job.location_id)), ''),
+    'time_zone',     v_settings.time_zone,
+    'job_number',    'J' || v_job.job_number,
+    'first_name',    v_customer.first_name,
+    'racquet',       coalesce(nullif(btrim(concat_ws(' ', v_racket.brand, v_racket.model)), ''), 'Racquet'),
+    'status',        v_job.status,
+    'is_rush',       v_job.is_rush,
+    'promised_at',   v_job.promised_at,
+    'entered_at',    v_job.entered_at,
+    'completed_at',  v_job.completed_at,
+    'delivered_at',  v_job.delivered_at,
+    'mains',         jsonb_build_object(
+                       'string',            nullif(btrim(concat_ws(' ', v_job.main_brand, v_job.main_string)), ''),
+                       'tension',           v_job.main_tension,
+                       'customer_supplied', v_job.main_customer_supplied),
+    'crosses',       jsonb_build_object(
+                       'string',            nullif(btrim(concat_ws(' ', v_job.cross_brand, v_job.cross_string)), ''),
+                       'tension',           v_job.cross_tension,
+                       'customer_supplied', v_job.cross_customer_supplied),
+    'price',         v_job.price,
+    'paid',          v_job.paid_sale_id is not null,
+    'refunded',      v_job.refunded_at is not null,
+    'balance_due',   v_balance,
+    'plus_tax',      v_open and v_balance > 0 and coalesce(v_settings.tax_stringing, false)
+                       -- Taxed at the store where it's paid, which can be any (0165).
+                       and exists (select 1 from locations l where l.is_active and location_tax_rate(l.id) > 0)
+                       and not coalesce(v_customer.tax_exempt, false))
+    || case when (select count(*) from locations where is_active) > 1
+            then jsonb_build_object('store_name', (select name from locations where id = v_job.location_id))
+            else '{}'::jsonb end;
+end;
+$function$;
+
+-- >>> supabase/migrations/0166_location_review_fixes.sql
+-- =============================================================================
+-- 0166_location_review_fixes.sql — code review of several stores, part B
+-- (AceStock, Phase 6D)
+--
+--   1. report_inventory_value: every store together is worth what the stores
+--      are worth added up. A store below zero no longer takes value off
+--      another store's stock.
+--   2. A store can't close with a business day still to close: once it's
+--      closed no register is there to close the day. A store that never used
+--      End of Day has none. open_days_at() works the days out for this and
+--      for unclosed_days(). Closing also waits for sales and refunds under way.
+--   3. A retired frame can't go back into stock or the demo rack at a closed
+--      store.
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. Inventory value -------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.report_inventory_value(p_location_id uuid DEFAULT NULL::uuid)
+ RETURNS TABLE(product_id uuid, product text, category text, brand text, is_serialized boolean, on_hand numeric, cost numeric, sell_price numeric, value_at_cost numeric, retail_value numeric, demo_frames integer, demo_value_at_cost numeric, on_the_way numeric, on_the_way_value_at_cost numeric)
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+#variable_conflict use_column
+begin
+  perform require_admin();
+
+  return query
+  with stock as (
+    -- The store's stock, or every store's together. Each store's stock below
+    -- zero is worth nothing there, so it takes nothing off another's (0166).
+    select ls.product_id as pid, sum(ls.on_hand) as qty, sum(greatest(ls.on_hand, 0)) as worth
+      from location_stock ls
+     where p_location_id is null or ls.location_id = p_location_id
+     group by ls.product_id
+  ),
+  demo as (
+    select u.product_id as pid, count(*)::int as frames
+      from product_units u
+     where u.status in ('demo', 'assigned')
+       and (p_location_id is null or u.location_id = p_location_id)
+     group by u.product_id
+  ),
+  moving as (
+    -- Sent and not yet received: out of the sending store's stock, not yet
+    -- in the receiving store's (0159). Counted at the store it's going to.
+    select w.product_id as pid, sum(w.qty) as qty
+      from stock_on_the_way w
+     where p_location_id is null or w.location_id = p_location_id
+     group by w.product_id
+  )
+  select p.id,
+         trim(coalesce(p.brand, '') || ' ' || p.name),
+         c.name,
+         nullif(trim(p.brand), ''),
+         p.is_serialized,
+         coalesce(st.qty, 0),
+         p.cost,
+         p.sell_price,
+         coalesce(st.worth, 0) * p.cost,
+         coalesce(st.worth, 0) * p.sell_price,
+         coalesce(d.frames, 0),
+         case when d.frames is not null then d.frames * p.cost end,
+         coalesce(m.qty, 0),
+         case when m.qty is not null then m.qty * p.cost end
+    from products p
+    left join stock st on st.pid = p.id
+    left join categories c on c.id = p.category_id
+    left join demo d on d.pid = p.id
+    left join moving m on m.pid = p.id
+   where coalesce(st.qty, 0) <> 0 or coalesce(st.worth, 0) <> 0 or d.frames is not null or m.qty is not null
+   order by c.sort_order nulls last, c.name, nullif(trim(p.brand), '') nulls last, p.name, p.id;
+end;
+$function$;
+revoke all on function report_inventory_value(uuid) from public, anon;
+grant execute on function report_inventory_value(uuid) to authenticated;
+
+-- 2. Days still to close ---------------------------------------------------------------------
+-- A store's days with sales, refunds or an open or closed drawer and no close
+-- in force, from the first day it used End of Day (its first drawer or close,
+-- 0128). None for a store that never has.
+create or replace function open_days_at(p_location_id uuid, p_days integer default 31)
+returns setof date
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_zone  text;
+  v_today date;
+  v_from  date;
+  v_first date;
+begin
+  perform require_staff();
+  select time_zone into v_zone from settings where id;
+  if v_zone is null then
+    return;
+  end if;
+  v_first := least((select min(ds.business_day) from drawer_sessions ds join drawers dr on dr.id = ds.drawer_id
+                     where dr.location_id = p_location_id),
+                   (select min(business_day) from day_closes where location_id = p_location_id));
+  if v_first is null then
+    return;
+  end if;
+  v_today := shop_day(now());
+  v_from := greatest(v_today - greatest(least(coalesce(p_days, 31), 366), 1) + 1, v_first);
+  return query
+  select d from (
+    select (sold_at at time zone v_zone)::date as d from sales
+     where location_id = p_location_id and sold_at >= v_from::timestamp at time zone v_zone
+    union select (refunded_at at time zone v_zone)::date from refunds
+     where location_id = p_location_id and refunded_at >= v_from::timestamp at time zone v_zone
+    union select ds.business_day from drawer_sessions ds join drawers dr on dr.id = ds.drawer_id
+     where dr.location_id = p_location_id and ds.business_day >= v_from
+  ) days
+   where d between v_from and v_today
+     and not exists (select 1 from day_closes c
+                      where c.business_day = days.d and c.location_id = p_location_id and c.reopened_at is null)
+   order by d;
+end;
+$$;
+revoke all on function open_days_at(uuid, integer) from public, anon;
+grant execute on function open_days_at(uuid, integer) to authenticated;
+comment on function open_days_at(uuid, integer) is
+  'A store''s days with activity and no close, since it began using End of Day (0166)';
+
+-- This register's store: those days, plus today until it's closed.
+create or replace function unclosed_days(p_days integer default 31)
+returns setof date
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_store uuid;
+  v_today date;
+begin
+  perform require_staff();
+  if (select time_zone from settings where id) is null then
+    return;
+  end if;
+  v_store := current_location_id();
+  v_today := shop_day(now());
+  return query
+  select d from (
+    select o as d from open_days_at(v_store, p_days) o
+    union
+    select v_today
+     where not exists (select 1 from day_closes c
+                        where c.business_day = v_today and c.location_id = v_store and c.reopened_at is null)
+  ) days
+   order by d;
+end;
+$$;
+revoke all on function unclosed_days(integer) from public, anon;
+grant execute on function unclosed_days(integer) to authenticated;
+
+create or replace function location_close_blockers(p_location_id uuid)
+returns text[]
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  select array_remove(array[
+    (select count_phrase(count(*), 'product in stock', 'products in stock')
+       from location_stock ls join products p on p.id = ls.product_id
+      where ls.location_id = p_location_id and not p.is_serialized and ls.on_hand <> 0 having count(*) > 0),
+    (select count_phrase(count(*), 'frame', 'frames') from product_units
+      where location_id = p_location_id and status in ('in_stock', 'demo', 'assigned') having count(*) > 0),
+    (select count_phrase(count(*), 'demo out', 'demos out') from demo_loans
+      where location_id = p_location_id and back_at is null having count(*) > 0),
+    (select count_phrase(count(*), 'open drawer', 'open drawers')
+       from drawer_sessions s join drawers d on d.id = s.drawer_id
+      where d.location_id = p_location_id and s.closed_at is null having count(*) > 0),
+    (select 'an open stock count' from stock_counts
+      where location_id = p_location_id and status = 'open' limit 1),
+    (select count_phrase(count(*), 'transfer', 'transfers') from stock_transfers
+      where p_location_id in (from_location_id, to_location_id) and status in ('draft', 'sent') having count(*) > 0),
+    (select count_phrase(count(*), 'string job', 'string jobs') from string_jobs
+      where location_id = p_location_id and status in ('entered', 'complete') having count(*) > 0),
+    (select count_phrase(count(*), 'open purchase order', 'open purchase orders') from purchase_orders
+      where location_id = p_location_id and status in ('draft', 'sent') having count(*) > 0),
+    (select count_phrase(count(*), 'held ticket', 'held tickets') from held_tickets
+      where location_id = p_location_id and expires_at > now() having count(*) > 0),
+    (select count_phrase(count(*), 'day to close in End of Day', 'days to close in End of Day')
+       from open_days_at(p_location_id) having count(*) > 0)
+  ], null);
+$$;
+revoke all on function location_close_blockers(uuid) from public, anon, authenticated;
+
+create or replace function set_location_active(p_location_id uuid, p_active boolean)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_store    locations%rowtype;
+  v_blockers text[];
+begin
+  perform require_admin();
+  if p_active is null then
+    raise exception 'Say whether the store opens or closes' using errcode = '22023';
+  end if;
+  select * into v_store from locations where id = p_location_id for update;
+  if not found then
+    raise exception 'Unknown store %', p_location_id using errcode = '22023';
+  end if;
+  if v_store.is_active = p_active then
+    return;
+  end if;
+
+  if not p_active then
+    if not exists (select 1 from locations where is_active and id <> p_location_id) then
+      raise exception '% is the only store in use, so it can''t close', v_store.name using errcode = '22023';
+    end if;
+    -- Wait for anything adding to a store to finish, and hold off new ones
+    -- until this commits; they then find the store closed.
+    -- Refunds and sales come first, as an exchange writes them.
+    lock table refunds, sales, inventory_txns, product_units, demo_loans, drawer_sessions, stock_counts, stock_transfers,
+               string_jobs, purchase_orders, held_tickets in share mode;
+    v_blockers := location_close_blockers(p_location_id);
+    if cardinality(v_blockers) > 0 then
+      raise exception '% can''t close yet: %. Move, finish or cancel them first', v_store.name, array_to_string(v_blockers, ', ')
+        using errcode = '22023';
+    end if;
+  end if;
+
+  update locations set is_active = p_active where id = p_location_id;
+end;
+$$;
+revoke all on function set_location_active(uuid, boolean) from public, anon;
+grant execute on function set_location_active(uuid, boolean) to authenticated;
+
+-- 3. Frames at a closed store ----------------------------------------------------------------
+-- refuse_closed_location (0165) leaves a row that keeps its store alone, so a
+-- frame coming back into stock where it was needs its own check. Internal.
+create or replace function refuse_frame_at_closed_location()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_name text;
+begin
+  select name into v_name from locations where id = new.location_id and not is_active;
+  if found then
+    raise exception '% is closed, so this frame can''t go back in stock there', v_name using errcode = '22023';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function refuse_frame_at_closed_location() from public, anon, authenticated;
+drop trigger if exists trg_refuse_frame_at_closed_location on product_units;
+create trigger trg_refuse_frame_at_closed_location before update of status on product_units
+  for each row when (new.status in ('in_stock', 'demo', 'assigned') and old.status not in ('in_stock', 'demo', 'assigned'))
+  execute function refuse_frame_at_closed_location();
+
+-- >>> supabase/migrations/0167_sale_request_ids.sql
+-- =============================================================================
+-- 0167_sale_request_ids.sql — a sale sent twice is saved once
+-- (AceStock, Phase 6F)
+--
+-- Before: record_sale made its own id. When the connection dropped after the
+-- server saved a sale but before the register heard back, the cashier saw an
+-- error, pressed Complete sale again, and the sale was saved twice: stock,
+-- cash and reports all doubled.
+--
+--   1. sales.request_hash: a fingerprint of what the register asked for, on
+--      sales the register named.
+--   2. record_sale takes the sale's id, chosen by the register when the ticket
+--      starts. The same id with the same contents returns the saved sale; with
+--      different contents it's refused. Left out, it works as before, so a
+--      register still running the earlier app isn't affected.
+--      Otherwise unchanged from 0154.
+--
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. What was asked for ---------------------------------------------------------------------
+alter table sales add column if not exists request_hash text;
+comment on column sales.request_hash is
+  'Fingerprint of the register''s request, to tell a repeat from a different sale; null when the register gave no id (0167)';
+
+-- Internal. jsonb text is the same however the register ordered its keys.
+create or replace function sale_request_hash(p_lines jsonb, p_customer_id uuid, p_payments jsonb, p_note text,
+                                             p_ticket jsonb, p_approval_id uuid)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select encode(sha256(convert_to(
+    jsonb_build_array(p_lines, p_customer_id, p_payments, p_note, p_ticket, p_approval_id)::text, 'UTF8')), 'hex');
+$$;
+revoke all on function sale_request_hash(jsonb, uuid, jsonb, text, jsonb, uuid) from public, anon, authenticated;
+
+-- 2. record_sale ------------------------------------------------------------------------------
+-- The earlier signature goes, or a call without an id would match both.
+drop function if exists record_sale(jsonb, uuid, jsonb, text, jsonb, uuid);
+CREATE OR REPLACE FUNCTION public.record_sale(p_lines jsonb, p_customer_id uuid, p_payments jsonb, p_note text, p_ticket jsonb DEFAULT NULL::jsonb, p_approval_id uuid DEFAULT NULL::uuid, p_sale_id uuid DEFAULT NULL::uuid)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_sale_id     uuid := coalesce(p_sale_id, gen_random_uuid());
+  v_line        jsonb;
+  v_pay         jsonb;
+  v_product     uuid;
+  v_unit        uuid;
+  v_serialized  boolean;
+  v_job         uuid;
+  v_job_status  text;
+  v_job_paid    uuid;
+  v_gc          uuid;
+  v_qty         integer;
+  v_price       numeric;
+  v_line_total  numeric;
+  v_index       integer;
+  v_totals      jsonb;
+  v_taxed       boolean;
+  v_priced      jsonb;
+  v_list        numeric;
+  v_reason      text;
+  v_subtotal    numeric;
+  v_total       numeric;
+  v_paid        numeric := 0;
+  v_method      text;
+  v_amount      numeric;
+  v_bal         numeric;
+  v_prev        numeric;
+  v_onhand      numeric;
+  v_count       integer;
+  v_rate        numeric;
+  v_block       boolean := false;
+  v_checks      boolean := false;
+  v_check_no    text;
+  v_tax         numeric;
+  v_unit_status text;
+  v_unit_prod   uuid;
+  v_unit_price  numeric;
+  v_line_each   numeric;
+  v_ticket_each numeric;
+  v_line_disc   numeric;
+  v_disc_reason text;
+  v_group_id    uuid;
+  v_ticket      numeric := nullif(nullif(p_ticket->>'discount', '')::numeric, 0);
+  v_problem     text;
+  v_approved_by uuid;
+  v_exempt_id   text;
+  v_credit      numeric;
+  v_location    uuid;
+  v_unit_at     uuid;
+  v_request     text;
+  v_saved       text;
+begin
+  -- The register names each ticket's sale (0167), so asking again after a
+  -- lost reply returns the sale already saved instead of ringing a second.
+  -- Checked before anything else: since then the day may have closed, a price
+  -- moved, the store closed or the frame been sold (by this very sale).
+  if p_sale_id is not null then
+    perform require_staff();
+    v_request := sale_request_hash(p_lines, p_customer_id, p_payments, p_note, p_ticket, p_approval_id);
+    -- The same ticket sent twice at once: the second waits for the first.
+    perform pg_advisory_xact_lock(hashtextextended('acestock.sale:' || p_sale_id::text, 0));
+    select coalesce(request_hash, '') into v_saved from sales where id = p_sale_id;
+    if found then
+      if v_saved = v_request then
+        return p_sale_id;
+      end if;
+      raise exception 'This ticket has already been rung up, with different items or payments. Find it in Sales before ringing it again'
+        using errcode = 'P0001', hint = 'sale_already_saved';
+    end if;
+  end if;
+  v_location := current_location_id();
+
+  perform require_cents_each(p_lines, 'unit_price', 'Price');
+  perform require_cents_each(p_payments, 'amount', 'Payment amount');
+  if p_lines is null or jsonb_array_length(p_lines) = 0 then
+    raise exception 'A sale needs at least one line';
+  end if;
+  if p_customer_id is not null
+     and not exists (select 1 from customers where id = p_customer_id) then
+    raise exception 'Unknown customer_id %', p_customer_id;
+  end if;
+
+  select block_oversell, accept_checks into v_block, v_checks from settings where id = true;
+
+  -- Lock everything whose balance or state this sale checks, in a fixed order,
+  -- so a concurrent sale waits here and then sees this sale's effects.
+  if v_block then
+    perform 1 from products
+     where id in (select nullif(l->>'product_id', '')::uuid from jsonb_array_elements(p_lines) l)
+     order by id for no key update;
+  end if;
+  perform 1 from product_units
+   where id in (select nullif(l->>'product_unit_id', '')::uuid from jsonb_array_elements(p_lines) l)
+   order by id for update;
+  perform 1 from string_jobs
+   where id in (select nullif(l->>'string_job_id', '')::uuid from jsonb_array_elements(p_lines) l)
+   order by id for update;
+  perform 1 from gift_cards
+   where id in (
+     select nullif(l->>'gift_card_id', '')::uuid from jsonb_array_elements(p_lines) l
+     union
+     select nullif(p->>'gift_card_id', '')::uuid from jsonb_array_elements(coalesce(p_payments, '[]'::jsonb)) p)
+   order by id for update;
+  if p_customer_id is not null and exists (
+       select 1 from jsonb_array_elements(coalesce(p_payments, '[]'::jsonb)) p
+       where p->>'method' = 'store_credit') then
+    perform 1 from customers where id = p_customer_id for update;
+  end if;
+  if p_approval_id is not null then
+    perform 1 from discount_approvals where id = p_approval_id for update;
+  end if;
+  -- Read after the locks above, like everything else this sale checks.
+  v_exempt_id := customer_tax_exempt_id(p_customer_id);
+
+  -- The totals, and which lines are taxed, come from sale_totals: the same
+  -- function quote_sale uses, so the total the register showed before payment
+  -- is the total this sale requires.
+  v_totals   := sale_totals(p_lines, sale_ticket_with_customer(p_ticket, p_customer_id), v_exempt_id is not null);
+  v_subtotal := (v_totals->>'subtotal')::numeric;
+  v_tax      := (v_totals->>'tax')::numeric;
+  v_rate     := (v_totals->>'tax_rate')::numeric;
+  v_total    := (v_totals->>'total')::numeric;
+
+  insert into sales (id, customer_id, subtotal, note, ticket_discount, ticket_discount_reason, tax_exempt_id, request_hash)
+  values (v_sale_id, p_customer_id, 0, nullif(trim(p_note), ''),
+          v_ticket, v_totals->>'ticket_discount_reason', v_exempt_id, v_request);
+
+  for v_line, v_index in select value, ordinality - 1 from jsonb_array_elements(p_lines) with ordinality
+  loop
+    v_product := nullif(v_line->>'product_id', '')::uuid;
+    v_unit    := nullif(v_line->>'product_unit_id', '')::uuid;
+    v_job     := nullif(v_line->>'string_job_id', '')::uuid;
+    v_gc      := nullif(v_line->>'gift_card_id', '')::uuid;
+    v_qty     := (v_line->>'qty')::integer;
+    v_price   := (v_line->>'unit_price')::numeric;
+    v_priced  := v_totals->'lines'->v_index;
+    v_taxed   := (v_priced->>'taxable')::boolean;
+    v_list    := (v_priced->>'list_price')::numeric;
+    v_reason  := v_priced->>'price_reason';
+    -- The register sends the list price it showed (0105). If the catalog
+    -- price has moved since, a different price would be saved as a price
+    -- change nobody made: refuse, so the register shows the new price.
+    if (v_line->>'list_price') is not null
+       and (v_line->>'list_price')::numeric is distinct from v_list then
+      raise exception 'A price changed in the catalog while this ticket was open: check the ticket and take payment again'
+        using errcode = 'P0001', hint = 'price_moved';
+    end if;
+    v_unit_price  := (v_priced->>'unit_price')::numeric;
+    v_line_each   := nullif((v_priced->>'line_discount_each')::numeric, 0);
+    v_ticket_each := nullif((v_priced->>'ticket_discount_each')::numeric, 0);
+    v_line_disc   := nullif(nullif(v_priced->>'line_discount', '')::numeric, 0);
+    v_disc_reason := v_priced->>'discount_reason';
+    v_group_id    := nullif(v_priced->>'customer_group_id', '')::uuid;
+
+    perform require_sale_line(v_line);
+
+    v_line_total := v_qty * v_unit_price;
+
+    if v_product is not null then
+      select is_serialized into v_serialized from products where id = v_product;
+      if v_serialized is null then
+        raise exception 'Unknown product_id % in sale line', v_product;
+      end if;
+
+      if v_serialized then
+        -- Serialized: sell one specific physical unit; no stock ledger txn.
+        if v_unit is null then
+          raise exception 'Product % is serialized; a product_unit_id is required', v_product;
+        end if;
+        if v_qty <> 1 then
+          raise exception 'Serialized items sell one unit per line (qty must be 1)';
+        end if;
+        select status, product_id, location_id into v_unit_status, v_unit_prod, v_unit_at
+          from product_units where id = v_unit;
+        if v_unit_status is null then raise exception 'Unknown product_unit_id %', v_unit; end if;
+        if v_unit_prod <> v_product then raise exception 'Unit % does not belong to product %', v_unit, v_product; end if;
+        if v_unit_status <> 'in_stock' then raise exception 'Unit % is not in stock (status %)', v_unit, v_unit_status; end if;
+        if v_unit_at <> v_location then
+          raise exception 'This frame is recorded at %: transfer it here before selling it',
+            (select name from locations where id = v_unit_at);
+        end if;
+
+        insert into sale_lines (sale_id, product_id, product_unit_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason,
+                              customer_group_id)
+        values (v_sale_id, v_product, v_unit, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason,
+              v_group_id);
+        update product_units
+           set status = 'sold', sale_id = v_sale_id, customer_id = p_customer_id, updated_at = now()
+         where id = v_unit;
+      else
+        -- Fungible: quantity ledger, optional oversell block.
+        if v_block then
+          select coalesce(sum(qty), 0) into v_onhand from inventory_txns
+           where product_id = v_product and location_id = v_location;
+          if v_onhand < v_qty then
+            raise exception 'Not enough stock for product % (% on hand, % requested)', v_product, v_onhand, v_qty;
+          end if;
+        end if;
+        insert into sale_lines (sale_id, product_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason,
+                              customer_group_id)
+        values (v_sale_id, v_product, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason,
+              v_group_id);
+        insert into inventory_txns (txn_type, product_id, qty, sale_id) values ('sell', v_product, -v_qty, v_sale_id);
+      end if;
+
+    elsif v_job is not null then
+      if v_qty <> 1 then
+        raise exception 'A string job is charged once per line (qty must be 1)';
+      end if;
+      select status, paid_sale_id into v_job_status, v_job_paid from string_jobs where id = v_job;
+      if not found then
+        raise exception 'Unknown string_job_id % in sale line', v_job;
+      end if;
+      if v_job_status = 'cancelled' then
+        raise exception 'String job % was cancelled and can''t be charged', v_job;
+      end if;
+      if v_job_paid = v_sale_id then
+        raise exception 'String job % is on this ticket more than once', v_job;
+      end if;
+      if v_job_paid is not null then
+        raise exception 'String job % is already paid (sale %)', v_job, v_job_paid;
+      end if;
+      insert into sale_lines (sale_id, string_job_id, qty, unit_price, taxable, list_price, price_reason,
+                              price_before_discount, line_discount, line_discount_each, ticket_discount_each, discount_reason,
+                              customer_group_id)
+      values (v_sale_id, v_job, v_qty, v_unit_price, v_taxed, v_list, v_reason,
+              case when v_unit_price <> v_price then v_price end, v_line_disc, v_line_each, v_ticket_each, v_disc_reason,
+              v_group_id);
+      -- The job's price becomes what was actually charged (a register discount
+      -- sticks); the line keeps the job's price before the sale as its list price.
+      update string_jobs set paid_sale_id = v_sale_id, price = v_unit_price where id = v_job;
+
+    else
+      if not exists (select 1 from gift_cards where id = v_gc) then
+        raise exception 'Unknown gift_card_id % in sale line', v_gc;
+      end if;
+      select coalesce(sum(amount), 0) into v_prev from gift_card_txns where gift_card_id = v_gc;
+      insert into sale_lines (sale_id, gift_card_id, qty, unit_price, taxable) values (v_sale_id, v_gc, v_qty, v_price, v_taxed);
+      insert into gift_card_txns (gift_card_id, amount, reason, sale_id) values (v_gc, v_line_total, 'load', v_sale_id);
+      if v_prev <= 0 then update gift_cards set customer_id = p_customer_id where id = v_gc; end if;
+    end if;
+  end loop;
+
+  -- Discounts, checked after each line's own rules: anything over the staff
+  -- limit needs an admin (signed in, or their approval, used up by this sale).
+  v_problem := discount_approval_problem(v_totals, p_approval_id);
+  if v_problem is not null then
+    raise exception '%', v_problem;
+  end if;
+  if (v_totals->>'max_discount_percent')::numeric > (v_totals->>'staff_discount_cap')::numeric then
+    if is_admin() then
+      v_approved_by := auth.uid();
+    else
+      select approved_by into v_approved_by from discount_approvals where id = p_approval_id;
+      update discount_approvals set sale_id = v_sale_id where id = p_approval_id;
+    end if;
+    update sales set discount_approved_by = v_approved_by where id = v_sale_id;
+  end if;
+
+  -- In an exchange (record_exchange, 0077) the returned items' credit pays
+  -- first, as an 'exchange' payment; the payments cover the rest.
+  v_credit := nullif(current_setting('acestock.exchange_credit', true), '')::numeric;
+  if v_credit is not null and v_credit > 0 then
+    if v_credit > v_total + 0.005 then
+      raise exception 'The return ($%) is more than the new items ($%): give the difference back on the return',
+        to_char(v_credit, 'FM999999990.00'), to_char(v_total, 'FM999999990.00');
+    end if;
+    insert into sale_payments (sale_id, method, amount) values (v_sale_id, 'exchange', v_credit);
+    v_paid := v_credit;
+  end if;
+
+  if p_payments is not null then
+    for v_pay in select * from jsonb_array_elements(p_payments)
+    loop
+      v_method := v_pay->>'method';
+      v_amount := (v_pay->>'amount')::numeric;
+      v_gc     := nullif(v_pay->>'gift_card_id', '')::uuid;
+
+      if v_amount is null or v_amount <= 0 then raise exception 'Payment amount must be positive'; end if;
+      if v_method not in ('cash', 'credit', 'gift_card', 'store_credit', 'check') then raise exception 'Invalid payment method "%"', v_method; end if;
+
+      if v_method = 'gift_card' then
+        if v_gc is null then raise exception 'Gift card payment needs a gift_card_id'; end if;
+        select coalesce(sum(amount), 0) into v_bal from gift_card_txns where gift_card_id = v_gc;
+        if v_bal < v_amount then raise exception 'Gift card balance % is less than %', v_bal, v_amount; end if;
+        insert into gift_card_txns (gift_card_id, amount, reason, sale_id) values (v_gc, -v_amount, 'redeem', v_sale_id);
+        insert into sale_payments (sale_id, method, amount, gift_card_id) values (v_sale_id, 'gift_card', v_amount, v_gc);
+        select coalesce(sum(amount), 0) into v_bal from gift_card_txns where gift_card_id = v_gc;
+        if v_bal <= 0 then update gift_cards set customer_id = null where id = v_gc; end if;
+      elsif v_method = 'check' then
+        if not coalesce(v_checks, false) then
+          raise exception 'This shop doesn''t take checks: turn them on in Settings first';
+        end if;
+        v_check_no := require_check_number(v_pay->>'check_number');
+        insert into sale_payments (sale_id, method, amount, check_number) values (v_sale_id, 'check', v_amount, v_check_no);
+      elsif v_method = 'store_credit' then
+        if p_customer_id is null then raise exception 'Store credit needs a customer on the sale'; end if;
+        select coalesce(sum(amount), 0) into v_bal from store_credit_txns where customer_id = p_customer_id;
+        if v_bal < v_amount then raise exception 'Store credit balance % is less than %', v_bal, v_amount; end if;
+        insert into store_credit_txns (customer_id, amount, reason, sale_id) values (p_customer_id, -v_amount, 'redeem', v_sale_id);
+        insert into sale_payments (sale_id, method, amount) values (v_sale_id, 'store_credit', v_amount);
+      else
+        insert into sale_payments (sale_id, method, amount) values (v_sale_id, v_method, v_amount);
+      end if;
+
+      v_paid := v_paid + v_amount;
+    end loop;
+  end if;
+
+  if abs(v_paid - v_total) > 0.005 then
+    raise exception 'Payments ($%) must equal the sale total ($%). The total may have changed: go back and check the ticket.',
+      to_char(v_paid, 'FM999999990.00'), to_char(v_total, 'FM999999990.00');
+  end if;
+
+  select count(*) into v_count from sale_payments where sale_id = v_sale_id;
+  update sales
+     set subtotal = v_subtotal,
+         tax = v_tax,
+         tax_rate = v_rate,
+         payment_method = case
+           when v_count = 0 then null
+           when v_count = 1 then (select method from sale_payments where sale_id = v_sale_id limit 1)
+           else 'split'
+         end
+   where id = v_sale_id;
+
+  return v_sale_id;
+end;
+$function$;
+revoke all on function record_sale(jsonb, uuid, jsonb, text, jsonb, uuid, uuid) from public, anon;
+grant execute on function record_sale(jsonb, uuid, jsonb, text, jsonb, uuid, uuid) to authenticated;
+
+-- >>> supabase/migrations/0168_store_journal_codes.sql
+-- =============================================================================
+-- 0168_store_journal_codes.sql — a store keeps its QuickBooks code
+-- (AceStock, Phase 6F follow-up)
+--
+-- Before: the web app worked out a store's part of the journal number
+-- ("AS-20261105-EASTSIDE") from its name each time. Renaming the store, or
+-- opening another with a similar name, changed the number of days already
+-- exported, so exporting one again could count it twice in QuickBooks.
+--
+-- Now each store's code is saved once, when it's added, and stays when it's
+-- renamed. Stores there already keep the code they have today. The app can
+-- read the code but not set it: no write grant (0152 grants by column).
+--
+-- Re-runnable.
+-- =============================================================================
+
+alter table locations add column if not exists journal_code text;
+comment on column locations.journal_code is
+  'The store''s part of a QuickBooks journal number, from its first name; never changes (0168)';
+
+-- Internal. A name's plain letters and digits, at most 9: QuickBooks takes 21
+-- characters in a journal number and "AS-20261125-" uses 12.
+create or replace function plain_journal_code(p_name text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select left(regexp_replace(upper(p_name), '[^A-Z0-9]', '', 'g'), 9);
+$$;
+revoke all on function plain_journal_code(text) from public, anon, authenticated;
+
+-- Internal. The code with the first p_id_length characters of the store's id on the end.
+create or replace function journal_code_with_id(p_name text, p_id uuid, p_id_length integer)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $$
+  select left(plain_journal_code(p_name), 9 - p_id_length) || left(upper(replace(p_id::text, '-', '')), p_id_length);
+$$;
+revoke all on function journal_code_with_id(text, uuid, integer) from public, anon, authenticated;
+
+-- The stores there already: exactly what the app worked out until now, where
+-- every store sharing a code gets part of its id.
+update locations l
+   set journal_code = case
+         when plain_journal_code(l.name) = ''
+           or exists (select 1 from locations o where o.id <> l.id and plain_journal_code(o.name) = plain_journal_code(l.name))
+         then journal_code_with_id(l.name, l.id, 4)
+         else plain_journal_code(l.name)
+       end
+ where journal_code is null;
+
+create or replace function set_store_journal_code()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_id_length integer := 4;
+begin
+  new.journal_code := plain_journal_code(new.name);
+  -- Another store has it: only the new one's is told apart, so no existing code moves.
+  while new.journal_code = '' or exists (select 1 from locations where journal_code = new.journal_code) loop
+    new.journal_code := journal_code_with_id(new.name, new.id, v_id_length);
+    exit when v_id_length = 9;
+    v_id_length := v_id_length + 1;
+  end loop;
+  return new;
+end;
+$$;
+revoke all on function set_store_journal_code() from public, anon, authenticated;
+
+drop trigger if exists trg_store_journal_code on locations;
+create trigger trg_store_journal_code before insert on locations
+  for each row execute function set_store_journal_code();
+
+alter table locations alter column journal_code set not null;
+create unique index if not exists uq_locations_journal_code on locations (journal_code);
+
+-- >>> supabase/migrations/0169_run_once.sql
+-- =============================================================================
+-- 0169_run_once.sql — refunds, stock and credit sent twice are saved once
+-- (AceStock, Phase 6F follow-up)
+--
+-- Before: 0167 protected sales only. A browser sends a request again by itself
+-- when the connection drops before the reply, and staff press the button again
+-- after an error, so a partial refund, a delivery or a cash paid-out could be
+-- saved twice.
+--
+--   1. saved_requests: what each request saved, by the id the app gave it.
+--   2. run_once: runs one of the actions below under that id. The same id with
+--      the same contents returns the first answer without running again; with
+--      other contents it's refused. A refused action saves nothing, so its id
+--      can be used again.
+--
+-- The actions themselves are unchanged and can still be called directly, so an
+-- app still running the earlier version isn't affected.
+--
+-- Not covered, because a repeat is already refused or changes nothing: opening
+-- and closing drawers, starting and posting counts, demos, sending, cancelling
+-- and finishing transfers, statuses.
+--
+-- Re-runnable.
+-- =============================================================================
+
+-- 1. What was saved -------------------------------------------------------------------------
+create table if not exists saved_requests (
+  id           uuid primary key,
+  action       text not null,
+  request_hash text not null,
+  result       jsonb,
+  created_at   timestamptz not null default now()
+);
+comment on table saved_requests is
+  'Requests run_once has saved, so a repeat gets the first answer; kept 7 days (0169)';
+create index if not exists idx_saved_requests_created_at on saved_requests (created_at);
+-- Only run_once reads or writes it.
+alter table saved_requests enable row level security;
+revoke all on saved_requests from public, anon, authenticated;
+drop trigger if exists trg_enforce_staff_writer on saved_requests;
+create trigger trg_enforce_staff_writer before insert or update or delete on saved_requests
+  for each statement execute function enforce_staff_writer();
+
+-- 2. run_once --------------------------------------------------------------------------------
+create or replace function run_once(p_request_id uuid, p_action text, p_args jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  -- Each checks for itself who may use it, as when it's called directly.
+  c_actions constant text[] := array[
+    'record_refund', 'record_exchange', 'change_paid_string_job',
+    'receive_stock', 'adjust_stock', 'receive_units', 'receive_purchase_order', 'receive_stock_transfer',
+    'count_stock_scan',
+    'save_purchase_order', 'save_stock_transfer', 'hold_ticket',
+    'add_store_credit', 'adjust_gift_card', 'record_drawer_movement'];
+  v_hash    text;
+  v_saved   saved_requests%rowtype;
+  v_names   text[];
+  v_types   text[];
+  v_unknown text;
+  v_values  text;
+  v_columns text;
+  v_result  jsonb;
+begin
+  perform require_staff();
+  if p_request_id is null then
+    raise exception 'The request needs an id' using errcode = '22023';
+  end if;
+  if p_action is null or not (p_action = any(c_actions)) then
+    raise exception 'Unknown action %', p_action using errcode = '22023';
+  end if;
+  if p_args is null or jsonb_typeof(p_args) <> 'object' then
+    raise exception 'The request needs its details' using errcode = '22023';
+  end if;
+
+  -- The store counts as part of the request: the same entry at another store is another entry.
+  v_hash := encode(sha256(convert_to(jsonb_build_array(
+    p_action, p_args, nullif(current_setting('request.headers', true), '')::json ->> 'x-acestock-location')::text, 'UTF8')), 'hex');
+  -- Sent twice at once: the second waits for the first.
+  perform pg_advisory_xact_lock(hashtextextended('acestock.request:' || p_request_id::text, 0));
+  select * into v_saved from saved_requests where id = p_request_id;
+  if found then
+    if v_saved.request_hash = v_hash then
+      return jsonb_build_object('id', p_request_id, 'result', v_saved.result);
+    end if;
+    raise exception 'Your last try did save, and this one is different. Reload the page and check what was saved before entering more'
+      using errcode = 'P0001', hint = 'request_already_saved';
+  end if;
+
+  -- Called by name with the details given, read the way the API reads them.
+  select p.proargnames, array(select format_type(t.type_id, null)
+                                from unnest(p.proargtypes::oid[]) with ordinality t (type_id, position) order by t.position)
+    into strict v_names, v_types
+    from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname = p_action;
+  select string_agg(k, ', ') into v_unknown from jsonb_object_keys(p_args) k where k <> all(v_names);
+  if v_unknown is not null then
+    raise exception 'Unknown details for %: %', p_action, v_unknown using errcode = '22023';
+  end if;
+  select string_agg(format('%1$I => a.%1$I', arg.name), ', '), string_agg(format('%I %s', arg.name, arg.type), ', ')
+    into v_values, v_columns
+    from unnest(v_names, v_types) arg (name, type)
+   where p_args ? arg.name;
+  execute format('select to_jsonb(public.%I(%s)) from jsonb_to_record($1) as a(%s)', p_action, v_values, v_columns)
+    into v_result using p_args;
+
+  insert into saved_requests (id, action, request_hash, result) values (p_request_id, p_action, v_hash, v_result);
+  -- Repeats come within minutes; a few old rows go each time.
+  delete from saved_requests where id in (
+    select id from saved_requests where created_at < now() - interval '7 days'
+     order by created_at limit 20 for update skip locked);
+  return jsonb_build_object('id', p_request_id, 'result', v_result);
+end;
+$$;
+revoke all on function run_once(uuid, text, jsonb) from public, anon;
+grant execute on function run_once(uuid, text, jsonb) to authenticated;
+
 commit;

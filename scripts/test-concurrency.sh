@@ -40,6 +40,7 @@
 # on two transfers, two stores sending each other the same products, one
 # transfer received twice, one received while an admin settles it, two
 # stores' counts posted at once, and a transfer received during a count's post.
+# Last, the same ticket sent twice at once (saved once).
 #
 # Usage:  ./scripts/test-concurrency.sh            (local stack from `supabase start`)
 #         DB_URL=postgresql://... ./scripts/test-concurrency.sh
@@ -996,6 +997,22 @@ AT_CLOSING="select set_config('request.headers', '{\"x-acestock-location\":\"${C
 n=$(race "${AS_ADMIN}; ${AT_MAIN}; select set_location_active('${CLOSING}', false)" \
          "${AS_STAFF}; ${AT_CLOSING}; select receive_stock('${ADJUST_PRODUCT}', 1, null, null, '${RUN_TAG}')")
 check "stock comes in while its store closes" "$n" "$(store_state "${CLOSING}")"
+
+# 49. The same ticket sent twice at once (a retry while the first request is
+#     still running): both are answered, with one sale saved (0167).
+REPEATED=$(new_id)
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select record_sale('[{\"product_id\":\"${PRODUCT}\",\"qty\":1,\"unit_price\":20}]'::jsonb, null,
+  '[{\"method\":\"credit\",\"amount\":${SPEND_TOTAL}}]'::jsonb, '${RUN_TAG}', null, null, '${REPEATED}')")
+check_both "the same ticket sent twice at once" "$n" "$(psql_run -c "select count(*) || ' sale, '
+  || (select count(*) from sale_lines where sale_id = '${REPEATED}') || ' line' from sales where id = '${REPEATED}'")" "1 sale, 1 line"
+
+# 50. The same stock change sent twice at once (a browser repeating it by
+#     itself): both are answered, and the stock moves once (0169).
+REPEATED=$(new_id)
+n=$(race "${AS_STAFF}; ${AT_MAIN}; select run_once('${REPEATED}', 'receive_stock',
+  '{\"p_product_id\":\"${ADJUST_PRODUCT}\",\"p_qty\":2,\"p_unit_cost\":null,\"p_location\":null,\"p_note\":\"${REPEATED}\"}')")
+check_both "the same stock received twice at once" "$n" "$(psql_run -c "select count(*) || ' receipt of ' || trim_scale(sum(qty))
+  from inventory_txns where note = '${REPEATED}'")" "1 receipt of 2"
 
 rm -rf "$RACE_DIR"
 if (( failures > 0 )); then
